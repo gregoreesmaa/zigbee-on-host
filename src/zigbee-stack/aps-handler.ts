@@ -219,18 +219,22 @@ export class APSHandler {
 
         const hasSource16 = nwkHeader.source16 !== undefined;
 
-        // prune expired duplicates, only for relevant table to avoid pointless looping for current frame
+        // prune expired duplicates from the front (entries are maintained in expiresAt insertion order)
         if (hasSource16) {
             for (const [key, entry] of this.#duplicateTable16) {
-                if (entry.expiresAt <= now) {
-                    this.#duplicateTable16.delete(key);
+                if (entry.expiresAt > now) {
+                    break;
                 }
+
+                this.#duplicateTable16.delete(key);
             }
         } else {
             for (const [key, entry] of this.#duplicateTable64) {
-                if (entry.expiresAt <= now) {
-                    this.#duplicateTable64.delete(key);
+                if (entry.expiresAt > now) {
+                    break;
                 }
+
+                this.#duplicateTable64.delete(key);
             }
         }
 
@@ -253,6 +257,15 @@ export class APSHandler {
                 fragments.add(blockNumber);
                 entry.expiresAt = now + CONFIG_APS_DUPLICATE_TIMEOUT_MS;
 
+                // re-insert to preserve monotonic expiresAt order in the Map
+                if (hasSource16) {
+                    this.#duplicateTable16.delete(nwkHeader.source16!);
+                    this.#duplicateTable16.set(nwkHeader.source16!, entry);
+                } else {
+                    this.#duplicateTable64.delete(nwkHeader.source64!);
+                    this.#duplicateTable64.set(nwkHeader.source64!, entry);
+                }
+
                 return false;
             }
 
@@ -268,9 +281,18 @@ export class APSHandler {
             newEntry.fragments = new Set([apsHeader.fragBlockNumber ?? 0]);
         }
 
+        // delete before set so refreshed keys move to the tail, keeping expiresAt monotonic
         if (hasSource16) {
+            if (entry !== undefined) {
+                this.#duplicateTable16.delete(nwkHeader.source16!);
+            }
+
             this.#duplicateTable16.set(nwkHeader.source16!, newEntry);
         } else {
+            if (entry !== undefined) {
+                this.#duplicateTable64.delete(nwkHeader.source64!);
+            }
+
             this.#duplicateTable64.set(nwkHeader.source64!, newEntry);
         }
 
@@ -2525,7 +2547,7 @@ export class APSHandler {
 
         offset = lqiTable.writeUInt8(0 /* seq num */, offset);
         offset = lqiTable.writeUInt8(0 /* SUCCESS */, offset);
-        offset = lqiTable.writeUInt8(neighborTableEntries, offset);
+        offset = lqiTable.writeUInt8(Math.min(neighborTableEntries, 0xff), offset);
         offset = lqiTable.writeUInt8(startIndex, offset);
         offset = lqiTable.writeUInt8(entryCount, offset);
 

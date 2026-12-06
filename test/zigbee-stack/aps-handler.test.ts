@@ -1866,6 +1866,72 @@ describe("APS Handler", () => {
         expect(apsHandler.isDuplicateFrame(nwkHeader, { ...header }, later + 1)).toStrictEqual(true);
     });
 
+    it("maintains expiresAt insertion order so refreshed keys survive front-pruning", () => {
+        const baseFrameControl = {
+            frameType: ZigbeeAPSFrameType.DATA,
+            deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+            ackFormat: false,
+            security: false,
+            ackRequest: false,
+            extendedHeader: false,
+        };
+        const devA = { source16: 0x5101 } as ZigbeeNWKHeader;
+        const devB = { source16: 0x5102 } as ZigbeeNWKHeader;
+
+        // A inserted at t=1000 (expires 9000), B inserted at t=2000 (expires 10000)
+        expect(apsHandler.isDuplicateFrame(devA, { frameControl: baseFrameControl, counter: 1 } as ZigbeeAPSHeader, 1000)).toStrictEqual(false);
+        expect(apsHandler.isDuplicateFrame(devB, { frameControl: baseFrameControl, counter: 1 } as ZigbeeAPSHeader, 2000)).toStrictEqual(false);
+
+        // A refreshed with new counter at t=5000 (expires 13000) -> must move behind B
+        expect(apsHandler.isDuplicateFrame(devA, { frameControl: baseFrameControl, counter: 2 } as ZigbeeAPSHeader, 5000)).toStrictEqual(false);
+
+        // At t=10500: B (expires 10000) is pruned, A (expires 13000) must still be detected as duplicate
+        expect(apsHandler.isDuplicateFrame(devA, { frameControl: baseFrameControl, counter: 2 } as ZigbeeAPSHeader, 10500)).toStrictEqual(true);
+        // B was pruned so re-sending counter 1 is not a duplicate
+        expect(apsHandler.isDuplicateFrame(devB, { frameControl: baseFrameControl, counter: 1 } as ZigbeeAPSHeader, 10501)).toStrictEqual(false);
+    });
+
+    it("re-inserts fragmented entries on new block so front-pruning preserves extended expiry", () => {
+        const fragFrameControl = {
+            frameType: ZigbeeAPSFrameType.DATA,
+            deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+            ackFormat: false,
+            security: false,
+            ackRequest: false,
+            extendedHeader: true,
+        };
+        const devA = { source16: 0x5201 } as ZigbeeNWKHeader;
+        const devB = { source16: 0x5202 } as ZigbeeNWKHeader;
+
+        // A block 0 at t=1000 (expires 9000), B at t=2000 (expires 10000)
+        expect(
+            apsHandler.isDuplicateFrame(
+                devA,
+                { frameControl: fragFrameControl, counter: 9, fragmentation: ZigbeeAPSFragmentation.FIRST, fragBlockNumber: 0 } as ZigbeeAPSHeader,
+                1000,
+            ),
+        ).toStrictEqual(false);
+        expect(apsHandler.isDuplicateFrame(devB, { frameControl: fragFrameControl, counter: 1 } as ZigbeeAPSHeader, 2000)).toStrictEqual(false);
+
+        // A block 1 at t=5000 extends expiry to 13000 -> moves behind B
+        expect(
+            apsHandler.isDuplicateFrame(
+                devA,
+                { frameControl: fragFrameControl, counter: 9, fragmentation: ZigbeeAPSFragmentation.MIDDLE, fragBlockNumber: 1 } as ZigbeeAPSHeader,
+                5000,
+            ),
+        ).toStrictEqual(false);
+
+        // At t=10500: B expires, A block 1 is still tracked as duplicate
+        expect(
+            apsHandler.isDuplicateFrame(
+                devA,
+                { frameControl: fragFrameControl, counter: 9, fragmentation: ZigbeeAPSFragmentation.MIDDLE, fragBlockNumber: 1 } as ZigbeeAPSHeader,
+                10500,
+            ),
+        ).toStrictEqual(true);
+    });
+
     it("reassembles incoming fragments and clears state", async () => {
         const macHeader = { frameControl: {}, source16: 0x6001, destination16: ZigbeeConsts.COORDINATOR_ADDRESS } as MACHeader;
         const nwkHeader = {
@@ -2381,7 +2447,14 @@ describe("APS Handler", () => {
             });
         }
 
-        expect(() => apsHandler.getLQITableResponse(0)).toThrow(RangeError);
+        const lqiTable = apsHandler.getLQITableResponse(0);
+        expect(lqiTable.readUInt8(0)).toStrictEqual(0); // seq num
+        expect(lqiTable.readUInt8(1)).toStrictEqual(0); // SUCCESS
+        expect(lqiTable.readUInt8(2)).toStrictEqual(0xff); // total entries clamped to uint8 max
+        expect(lqiTable.readUInt8(3)).toStrictEqual(0); // start index
+        expect(lqiTable.readUInt8(4)).toStrictEqual(0xff); // entry count
+        expect(lqiTable.byteLength).toStrictEqual(5 + 0xff * 22);
+
         const clipCall = debugSpy.mock.calls.find(([messageFactory]) => {
             return typeof messageFactory === "function" && messageFactory().includes("LQI table clipped");
         });

@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { logger } from "../utils/logger.js";
 import { decodeMACCapabilities, encodeMACCapabilities, MACAssociationStatus, type MACCapabilities, type MACHeader } from "../zigbee/mac.js";
 import {
@@ -412,6 +412,8 @@ export class StackContext {
 
     #savePath: string;
     #saveStateTimeout: NodeJS.Timeout | undefined;
+    #saveInFlight: Promise<void> | undefined;
+    #saveDirty = false;
 
     #loaded = false;
 
@@ -1032,6 +1034,30 @@ export class StackContext {
      * - END_MARKER
      */
     public async saveState(): Promise<void> {
+        if (this.#saveInFlight !== undefined) {
+            this.#saveDirty = true;
+            await this.#saveInFlight;
+
+            return;
+        }
+
+        const run = async (): Promise<void> => {
+            try {
+                do {
+                    this.#saveDirty = false;
+                    await this.#writeStateOnce();
+                } while (this.#saveDirty);
+            } finally {
+                this.#saveInFlight = undefined;
+                this.#saveDirty = false;
+            }
+        };
+
+        this.#saveInFlight = run();
+        await this.#saveInFlight;
+    }
+
+    async #writeStateOnce(): Promise<void> {
         let totalSize =
             calculateTLVSize(1) + // VERSION
             calculateTLVSize(8) + // EUI64
@@ -1114,9 +1140,11 @@ export class StackContext {
         state.writeUInt8(TLVTag.END_MARKER, offset++);
 
         const writtenState = state.subarray(0, offset);
+        const tmpPath = `${this.#savePath}.tmp`;
 
-        // write only the used portion
-        await writeFile(this.#savePath, writtenState);
+        // write only the used portion atomically via temp file + rename
+        await writeFile(tmpPath, writtenState);
+        await rename(tmpPath, this.#savePath);
 
         logger.debug(() => `Saved state to ${this.#savePath} (${writtenState.byteLength} bytes)`, NS);
     }

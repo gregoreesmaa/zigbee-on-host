@@ -115,6 +115,14 @@ export class OTRCPDriver {
 
     #pendingChangeChannel: NodeJS.Timeout | undefined;
 
+    readonly #streamRawTxQueue: Array<{
+        frame: Buffer;
+        resolve: () => void;
+        reject: (error: unknown) => void;
+    }> = [];
+    #streamRawTxInFlight = false;
+    #streamRawRetryWaiter: { timer: NodeJS.Timeout; reject: (error: Error) => void } | undefined;
+
     constructor(
         transport: TransportInterface,
         callbacks: StackCallbacks,
@@ -219,9 +227,16 @@ export class OTRCPDriver {
      * @returns increased TID offsetted by +1. [1-14] range for the "actually-used" value (0 is reserved)
      */
     private nextSpinelTID(): number {
-        this.#spinelTID = (this.#spinelTID + 1) % CONFIG_TID_MASK;
+        for (let i = 0; i < CONFIG_TID_MASK; i++) {
+            this.#spinelTID = (this.#spinelTID + 1) % CONFIG_TID_MASK;
+            const candidate = this.#spinelTID + 1;
 
-        return this.#spinelTID + 1;
+            if (!this.#tidWaiters.has(candidate)) {
+                return candidate;
+            }
+        }
+
+        throw new Error(`No free Spinel TIDs available (${this.#tidWaiters.size} in flight)`);
     }
 
     // #endregion
@@ -230,9 +245,19 @@ export class OTRCPDriver {
 
     public async waitForTID(tid: number, timeout: number): Promise<SpinelFrame> {
         return await new Promise<SpinelFrame>((resolve, reject) => {
-            // TODO reject if tid already present? (shouldn't happen as long as concurrency is fine...)
+            if (this.#tidWaiters.has(tid)) {
+                reject(new Error(`-x-> SPINEL[tid=${tid}] TID already in flight`));
+
+                return;
+            }
+
+            const timer = setTimeout(() => {
+                this.#tidWaiters.delete(tid);
+                reject(new Error(`-x-> SPINEL[tid=${tid}] Timeout after ${timeout}ms`));
+            }, timeout);
+
             this.#tidWaiters.set(tid, {
-                timer: setTimeout(reject.bind(this, new Error(`-x-> SPINEL[tid=${tid}] Timeout after ${timeout}ms`)), timeout),
+                timer,
                 resolve,
                 reject,
             });
@@ -326,6 +351,7 @@ export class OTRCPDriver {
 
         if (waiter) {
             clearTimeout(waiter.timer);
+            this.#tidWaiters.delete(spinelFrame.header.tid);
         }
 
         /* v8 ignore else -- @preserve */
@@ -376,8 +402,6 @@ export class OTRCPDriver {
                 waiter.reject(new Error(`Failed with status=${SpinelStatus[status]}`, { cause: status }));
             }
         }
-
-        this.#tidWaiters.delete(spinelFrame.header.tid);
     }
 
     public async sendCommand(commandId: SpinelCommandId, buffer: Buffer, waitForResponse: false): Promise<undefined>;
@@ -419,9 +443,7 @@ export class OTRCPDriver {
         await this.sendCommand(SpinelCommandId.PROP_VALUE_SET, payload, true, timeout);
     }
 
-    public async sendStreamRaw(payload: Buffer): Promise<void> {
-        const frame = writePropertyStreamRaw(payload, this.#streamRawConfig);
-
+    async #sendStreamRawWithRetries(frame: Buffer): Promise<void> {
         for (let attempt = 0; ; attempt++) {
             try {
                 await this.setProperty(frame);
@@ -446,11 +468,47 @@ export class OTRCPDriver {
                     NS,
                 );
 
-                await new Promise<void>((resolve) => {
-                    setTimeout(resolve, delayMs);
+                await new Promise<void>((resolve, reject) => {
+                    const timer = setTimeout(() => {
+                        this.#streamRawRetryWaiter = undefined;
+                        resolve();
+                    }, delayMs);
+
+                    this.#streamRawRetryWaiter = { timer, reject };
                 });
             }
         }
+    }
+
+    async #drainStreamRawTxQueue(): Promise<void> {
+        this.#streamRawTxInFlight = true;
+
+        try {
+            while (this.#streamRawTxQueue.length > 0) {
+                const entry = this.#streamRawTxQueue.shift()!;
+
+                try {
+                    await this.#sendStreamRawWithRetries(entry.frame);
+                    entry.resolve();
+                } catch (error) {
+                    entry.reject(error);
+                }
+            }
+        } finally {
+            this.#streamRawTxInFlight = false;
+        }
+    }
+
+    public async sendStreamRaw(payload: Buffer): Promise<void> {
+        const frame = writePropertyStreamRaw(payload, this.#streamRawConfig);
+
+        return await new Promise<void>((resolve, reject) => {
+            this.#streamRawTxQueue.push({ frame, resolve, reject });
+
+            if (!this.#streamRawTxInFlight) {
+                void this.#drainStreamRawTxQueue();
+            }
+        });
     }
 
     /**
@@ -806,6 +864,18 @@ export class OTRCPDriver {
 
         clearTimeout(this.#pendingChangeChannel);
         this.#pendingChangeChannel = undefined;
+
+        if (this.#streamRawRetryWaiter) {
+            clearTimeout(this.#streamRawRetryWaiter.timer);
+            const retryWaiter = this.#streamRawRetryWaiter;
+            this.#streamRawRetryWaiter = undefined;
+            retryWaiter.reject(new Error("Driver stopped"));
+        }
+
+        while (this.#streamRawTxQueue.length > 0) {
+            const queued = this.#streamRawTxQueue.shift()!;
+            queued.reject(new Error("Driver stopped"));
+        }
 
         for (const [, waiter] of this.#tidWaiters) {
             clearTimeout(waiter.timer);

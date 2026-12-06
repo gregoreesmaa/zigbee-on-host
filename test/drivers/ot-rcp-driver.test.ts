@@ -8,6 +8,7 @@ import { OTRCPDriver, type TransportInterfaceEventMap } from "../../src/drivers/
 import { SpinelCommandId } from "../../src/spinel/commands.js";
 import { SpinelPropertyId } from "../../src/spinel/properties.js";
 import {
+    decodeSpinelFrame,
     encodeSpinelFrame,
     SPINEL_HEADER_FLG_SPINEL,
     type SpinelFrame,
@@ -3303,8 +3304,8 @@ describe("OT RCP Driver", () => {
             expect(driver.nwkHandler.findBestSourceRoute(0xfffc, undefined)).toStrictEqual([undefined, undefined, undefined]); // bcast
 
             expect(linksSpy).toStrictEqual([
-                { address: 0x96ba, incomingCost: 1, outgoingCost: 1 },
                 { address: 0x91d2, incomingCost: 1, outgoingCost: 1 },
+                { address: 0x96ba, incomingCost: 1, outgoingCost: 1 },
                 { address: 0xcb47, incomingCost: 1, outgoingCost: 1 },
             ]);
             expect(manyToOneSpy).toStrictEqual(ZigbeeNWKManyToOne.WITH_SOURCE_ROUTING);
@@ -4396,6 +4397,161 @@ describe("OT RCP Driver", () => {
             expect(writeSpy).toHaveBeenCalledTimes(4);
             expect(warningSpy).toHaveBeenCalledTimes(1);
             warningSpy.mockRestore();
+        });
+
+        it("serializes 24 concurrent sendStreamRaw calls strictly 1 in-flight in FIFO order across 14-TID wrap", async () => {
+            const totalFrames = 24;
+            let inFlight = 0;
+            let maxInFlight = 0;
+            const sentSeqs: number[] = [];
+
+            const writeSpy = vi.spyOn(driver.transport, "write").mockImplementation((chunk: Buffer) => {
+                inFlight += 1;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+
+                const decoded = decodeSpinelFrame(chunk);
+                const tid = decoded.header.tid;
+                // payload format: propId(1) + lenLE(2) + macPayload(...)
+                const macPayloadFirstByte = decoded.payload[3];
+                sentSeqs.push(macPayloadFirstByte);
+
+                setTimeout(() => {
+                    inFlight -= 1;
+                    driver.transport.emit("data", makeSpinelLastStatus(tid, SpinelStatus.OK));
+                }, 5);
+
+                return true;
+            });
+
+            const promises = Array.from({ length: totalFrames }, (_, idx) => driver.sendStreamRaw(Buffer.from([idx, 0xaa, 0xbb])));
+
+            // Only the first frame should have been written synchronously while the rest wait in the FIFO queue
+            expect(writeSpy).toHaveBeenCalledTimes(1);
+            expect(inFlight).toStrictEqual(1);
+
+            await vi.runAllTimersAsync();
+            await expect(Promise.all(promises)).resolves.toStrictEqual(Array(totalFrames).fill(undefined));
+
+            expect(writeSpy).toHaveBeenCalledTimes(totalFrames);
+            expect(maxInFlight).toStrictEqual(1);
+            expect(sentSeqs).toStrictEqual(Array.from({ length: totalFrames }, (_, idx) => idx));
+        });
+
+        it("does not block non-STREAM_RAW property reads while sendStreamRaw is in flight or queued", async () => {
+            const pendingStreamRawTids: number[] = [];
+            let rssiTid: number | undefined;
+
+            const writeSpy = vi.spyOn(driver.transport, "write").mockImplementation((chunk: Buffer) => {
+                const decoded = decodeSpinelFrame(chunk);
+
+                if (decoded.commandId === SpinelCommandId.PROP_VALUE_GET) {
+                    rssiTid = decoded.header.tid;
+                } else {
+                    pendingStreamRawTids.push(decoded.header.tid);
+                }
+
+                return true;
+            });
+
+            const tx1 = driver.sendStreamRaw(Buffer.from([0x11, 0x22]));
+            const tx2 = driver.sendStreamRaw(Buffer.from([0x33, 0x44]));
+
+            expect(pendingStreamRawTids).toHaveLength(1);
+
+            const propPromise = driver.getProperty(SpinelPropertyId.PHY_RSSI);
+
+            expect(rssiTid).toBeDefined();
+            expect(rssiTid).not.toStrictEqual(pendingStreamRawTids[0]);
+            expect(writeSpy).toHaveBeenCalledTimes(2);
+
+            driver.transport.emit("data", makeSpinelLastStatus(rssiTid!, SpinelStatus.OK));
+            await expect(propPromise).resolves.toBeDefined();
+
+            // tx2 still must not have been written before tx1 completes
+            expect(pendingStreamRawTids).toHaveLength(1);
+
+            driver.transport.emit("data", makeSpinelLastStatus(pendingStreamRawTids[0], SpinelStatus.OK));
+            await expect(tx1).resolves.toBeUndefined();
+
+            // Now tx2 is dispatched
+            expect(pendingStreamRawTids).toHaveLength(2);
+            driver.transport.emit("data", makeSpinelLastStatus(pendingStreamRawTids[1], SpinelStatus.OK));
+            await expect(tx2).resolves.toBeUndefined();
+        });
+
+        it("continues draining queued sendStreamRaw calls after a failure and keeps retries serialized", async () => {
+            const statuses = [SpinelStatus.NO_ACK, SpinelStatus.CCA_FAILURE, SpinelStatus.OK, SpinelStatus.OK];
+            let callIdx = 0;
+            let inFlight = 0;
+            let maxInFlight = 0;
+
+            const writeSpy = vi.spyOn(driver.transport, "write").mockImplementation((chunk: Buffer) => {
+                inFlight += 1;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+
+                const decoded = decodeSpinelFrame(chunk);
+                const status = statuses[callIdx] ?? SpinelStatus.OK;
+                callIdx += 1;
+
+                setTimeout(() => {
+                    inFlight -= 1;
+                    driver.transport.emit("data", makeSpinelLastStatus(decoded.header.tid, status));
+                }, 5);
+
+                return true;
+            });
+
+            const tx1 = driver.sendStreamRaw(Buffer.from([0x01]));
+            const tx2 = driver.sendStreamRaw(Buffer.from([0x02]));
+            const tx3 = driver.sendStreamRaw(Buffer.from([0x03]));
+
+            const tx1Expect = expect(tx1).rejects.toMatchObject({ cause: SpinelStatus.NO_ACK });
+            await vi.runAllTimersAsync();
+
+            await tx1Expect;
+            await expect(tx2).resolves.toBeUndefined();
+            await expect(tx3).resolves.toBeUndefined();
+
+            expect(maxInFlight).toStrictEqual(1);
+            expect(writeSpy).toHaveBeenCalledTimes(4);
+        });
+
+        it("never overwrites an in-flight TID waiter and cleans up timed-out TIDs", async () => {
+            const writeSpy = vi.spyOn(driver.transport, "write").mockReturnValue(true);
+
+            // Occupy all 14 Spinel TIDs (1..14) with non-STREAM_RAW commands
+            const inFlightCommands: Array<Promise<SpinelFrame>> = [];
+            const usedTids = new Set<number>();
+
+            for (let i = 0; i < 14; i++) {
+                inFlightCommands.push(driver.getProperty(SpinelPropertyId.PHY_RSSI, 1000));
+                usedTids.add(driver.currentSpinelTID);
+            }
+
+            expect(usedTids.size).toStrictEqual(14);
+            expect(writeSpy).toHaveBeenCalledTimes(14);
+
+            // 15th concurrent command must reject instead of overwriting TID 1
+            await expect(driver.getProperty(SpinelPropertyId.PHY_RSSI, 1000)).rejects.toThrow("No free Spinel TIDs available");
+
+            // Direct waitForTID on an already in-flight TID must also reject immediately
+            await expect(driver.waitForTID(1, 1000)).rejects.toThrow("TID already in flight");
+
+            // Resolve TID 1..13, let TID 14 time out and verify TID 14 is cleaned up and reusable
+            for (let tid = 1; tid <= 13; tid++) {
+                driver.transport.emit("data", makeSpinelLastStatus(tid, SpinelStatus.OK));
+            }
+
+            await expect(Promise.all(inFlightCommands.slice(0, 13))).resolves.toHaveLength(13);
+
+            const timeoutExpect = expect(inFlightCommands[13]).rejects.toThrow("Timeout after 1000ms");
+            await vi.advanceTimersByTimeAsync(1000);
+            await timeoutExpect;
+
+            // TID 14 should now be free again
+            const reusedWaiter = driver.waitForTID(14, 1000);
+            driver.transport.emit("data", makeSpinelLastStatus(14, SpinelStatus.OK));
+            await expect(reusedWaiter).resolves.toBeDefined();
         });
     });
 

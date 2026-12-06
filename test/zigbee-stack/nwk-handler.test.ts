@@ -1589,4 +1589,193 @@ describe("NWK Handler", () => {
         expect(linkSpy).toHaveBeenCalledWith([]);
         linkSpy.mockRestore();
     });
+
+    it("caps periodic link status to top-20 best FFD routers sorted ascending and excludes RFDs", async () => {
+        const bestAddresses = new Set<number>();
+        const rfdAddresses = new Set<number>();
+
+        // Register 50 FFD neighbor routers in descending address order;
+        // 20 have high LQA (255 -> cost 1) and 30 have poor LQA (30 -> cost 7).
+        for (let i = 49; i >= 0; i--) {
+            const addr16 = 0x2000 + i;
+            const addr64 = 0x00124b0000010000n + BigInt(i);
+            const isBest = i % 2 === 0 && bestAddresses.size < 20;
+
+            if (isBest) {
+                bestAddresses.add(addr16);
+            }
+
+            mockContext.address16ToAddress64.set(addr16, addr64);
+            mockContext.deviceTable.set(addr64, {
+                address16: addr16,
+                capabilities: {
+                    rxOnWhenIdle: true,
+                    deviceType: ZigbeeMACConsts.DEVICE_TYPE_FFD,
+                    alternatePANCoordinator: false,
+                } as MACCapabilities,
+                authorized: true,
+                neighbor: true,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [isBest ? 255 : 30],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+        }
+
+        // Register 5 RFD end-device neighbors with perfect LQA — must be excluded
+        for (let i = 0; i < 5; i++) {
+            const addr16 = 0x1000 + i;
+            const addr64 = 0x00124b0000020000n + BigInt(i);
+            rfdAddresses.add(addr16);
+
+            mockContext.address16ToAddress64.set(addr16, addr64);
+            mockContext.deviceTable.set(addr64, {
+                address16: addr16,
+                capabilities: {
+                    rxOnWhenIdle: false,
+                    deviceType: ZigbeeMACConsts.DEVICE_TYPE_RFD,
+                    alternatePANCoordinator: false,
+                } as MACCapabilities,
+                authorized: true,
+                neighbor: true,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [255],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+        }
+
+        const sendLinkStatusSpy = vi.spyOn(nwkHandler, "sendLinkStatus");
+        const sendCommandSpy = vi.spyOn(nwkHandler, "sendCommand").mockResolvedValue(true);
+
+        await nwkHandler.sendPeriodicZigbeeNWKLinkStatus();
+
+        expect(sendLinkStatusSpy).toHaveBeenCalledTimes(1);
+        expect(sendCommandSpy).toHaveBeenCalledTimes(1); // stays 1 frame / 15s
+
+        const sentLinks = sendLinkStatusSpy.mock.calls[0][0];
+        expect(sentLinks).toHaveLength(20);
+
+        for (let i = 0; i < sentLinks.length; i++) {
+            expect(rfdAddresses.has(sentLinks[i].address)).toStrictEqual(false);
+            expect(bestAddresses.has(sentLinks[i].address)).toStrictEqual(true);
+            expect(sentLinks[i].incomingCost).toStrictEqual(1);
+
+            if (i > 0) {
+                expect(sentLinks[i].address).toBeGreaterThan(sentLinks[i - 1].address);
+            }
+        }
+
+        sendCommandSpy.mockRestore();
+        sendLinkStatusSpy.mockRestore();
+    });
+
+    it("evicts stale FFD routers after emitting zeroed link cost once", async () => {
+        const addr16 = 0x3456;
+        const addr64 = 0x00124b0000033456n;
+        mockContext.address16ToAddress64.set(addr16, addr64);
+        mockContext.deviceTable.set(addr64, {
+            address16: addr16,
+            capabilities: {
+                rxOnWhenIdle: true,
+                deviceType: ZigbeeMACConsts.DEVICE_TYPE_FFD,
+                alternatePANCoordinator: false,
+            } as MACCapabilities,
+            authorized: true,
+            neighbor: true,
+            lastTransportedNetworkKeySeq: undefined,
+            recentLQAs: [220],
+            incomingNWKFrameCounter: undefined,
+            endDeviceTimeout: undefined,
+            linkStatusMisses: 3, // at CONFIG_NWK_ROUTER_AGE_LIMIT
+        });
+
+        const sendLinkStatusSpy = vi.spyOn(nwkHandler, "sendLinkStatus").mockResolvedValue();
+
+        await nwkHandler.sendPeriodicZigbeeNWKLinkStatus();
+        expect(sendLinkStatusSpy).toHaveBeenNthCalledWith(1, [{ address: addr16, incomingCost: 0, outgoingCost: 0 }]);
+        expect(mockContext.deviceTable.get(addr64)?.neighbor).toStrictEqual(false);
+
+        await nwkHandler.sendPeriodicZigbeeNWKLinkStatus();
+        expect(sendLinkStatusSpy).toHaveBeenNthCalledWith(2, []);
+
+        sendLinkStatusSpy.mockRestore();
+    });
+
+    it("bounds sourceRouteTable to at most 3 routes per destination across route records and link statuses", async () => {
+        const device16 = 0x4567;
+        const device64 = 0x00124b0000044567n;
+        mockContext.address16ToAddress64.set(device16, device64);
+        mockContext.deviceTable.set(device64, {
+            address16: device16,
+            capabilities: {
+                rxOnWhenIdle: true,
+                deviceType: ZigbeeMACConsts.DEVICE_TYPE_FFD,
+                alternatePANCoordinator: false,
+            } as MACCapabilities,
+            authorized: true,
+            neighbor: false,
+            lastTransportedNetworkKeySeq: undefined,
+            recentLQAs: [],
+            incomingNWKFrameCounter: undefined,
+            endDeviceTimeout: undefined,
+            linkStatusMisses: 0,
+        });
+
+        const macHeader = {
+            frameControl: {},
+            source16: device16,
+            source64: device64,
+            sequenceNumber: 1,
+        } as MACHeader;
+        const nwkHeader = {
+            frameControl: {},
+            source16: device16,
+            source64: device64,
+            destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+            seqNum: 1,
+        } as ZigbeeNWKHeader;
+
+        // Send 10 distinct ROUTE_RECORD frames with varying hop counts
+        for (let i = 0; i < 10; i++) {
+            const relayCount = (i % 3) + 1;
+            const bytes = [ZigbeeNWKCommandId.ROUTE_RECORD, relayCount];
+
+            for (let r = 0; r < relayCount; r++) {
+                const relay = 0x5000 + i * 16 + r;
+                bytes.push(relay & 0xff, (relay >> 8) & 0xff);
+            }
+
+            await nwkHandler.processCommand(Buffer.from(bytes), macHeader, nwkHeader);
+
+            const routes = mockContext.sourceRouteTable.get(device16);
+            expect(routes).toBeDefined();
+            expect(routes!.length).toBeLessThanOrEqual(3);
+        }
+
+        expect(mockContext.sourceRouteTable.get(device16)).toHaveLength(3);
+
+        // Send a LINK_STATUS with 10 distinct neighbor links
+        const lsBytes = [ZigbeeNWKCommandId.LINK_STATUS, 0x60 | 10];
+
+        for (let i = 0; i < 10; i++) {
+            const neighborAddr = i === 0 ? ZigbeeConsts.COORDINATOR_ADDRESS : 0x6000 + i;
+            const incomingCost = (i % 5) + 1;
+            lsBytes.push(neighborAddr & 0xff, (neighborAddr >> 8) & 0xff, incomingCost);
+        }
+
+        await nwkHandler.processCommand(Buffer.from(lsBytes), macHeader, nwkHeader);
+
+        const routesAfterLinkStatus = mockContext.sourceRouteTable.get(device16);
+        expect(routesAfterLinkStatus).toBeDefined();
+        expect(routesAfterLinkStatus).toHaveLength(3);
+
+        // Single-pass findBestSourceRoute should still select the lowest-cost route cleanly
+        const [relayIndex, relayAddresses, pathCost] = nwkHandler.findBestSourceRoute(device16, device64);
+        expect(relayIndex).toBeUndefined();
+        expect(relayAddresses).toBeUndefined();
+        expect(pathCost).toStrictEqual(1);
+    });
 });

@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -959,6 +959,42 @@ describe("StackContext", () => {
             const [secondRejoinStatus] = await context.associate(device16, device64, false, sleepyCap, true);
             expect(secondRejoinStatus).toStrictEqual(0);
             expect(context.indirectTransmissions.get(device64)).toContain(queuedItem);
+        });
+
+        it("coalesces concurrent saveState calls with single-flight mutex and atomic rename without leaving .tmp file", async () => {
+            const statePath = join(saveDir, "zoh.save");
+            const saves: Promise<void>[] = [];
+
+            for (let i = 0; i < 10; i++) {
+                const address64 = 0x00124b0000cc0000n + BigInt(i);
+                const address16 = 0x3000 + i;
+
+                context.deviceTable.set(address64, {
+                    address16,
+                    capabilities: undefined,
+                    authorized: true,
+                    neighbor: true,
+                    lastTransportedNetworkKeySeq: undefined,
+                    recentLQAs: [],
+                    incomingNWKFrameCounter: undefined,
+                    endDeviceTimeout: undefined,
+                    linkStatusMisses: 0,
+                });
+                context.address16ToAddress64.set(address16, address64);
+
+                saves.push(context.saveState());
+            }
+
+            await Promise.all(saves);
+
+            expect(existsSync(statePath)).toStrictEqual(true);
+            expect(existsSync(`${statePath}.tmp`)).toStrictEqual(false);
+
+            const reloaded = new StackContext(mockStackContextCallbacks, statePath, createNetParams());
+            await reloaded.loadState();
+
+            expect(reloaded.deviceTable.size).toStrictEqual(10);
+            expect(reloaded.deviceTable.has(0x00124b0000cc0009n)).toStrictEqual(true);
         });
     });
 

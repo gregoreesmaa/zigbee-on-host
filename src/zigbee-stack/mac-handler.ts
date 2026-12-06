@@ -18,6 +18,9 @@ import type { StackCallbacks, StackContext } from "./stack-context.js";
 
 const NS = "mac-handler";
 
+/** Maximum number of queued indirect transmissions per sleepy end device. */
+export const MAX_INDIRECT_TX_PER_DEVICE = 16;
+
 /**
  * Callbacks from MAC handler to parent layer
  */
@@ -164,6 +167,15 @@ export class MACHandler {
                 const addrTXs = this.#context.indirectTransmissions.get(dest64);
 
                 if (addrTXs) {
+                    if (addrTXs.length >= MAX_INDIRECT_TX_PER_DEVICE) {
+                        addrTXs.splice(0, addrTXs.length - MAX_INDIRECT_TX_PER_DEVICE + 1);
+                        logger.debug(
+                            () =>
+                                `=|=> MAC[seqNum=${seqNum} dst=${dest16}:${dest64}] indirect queue full (max=${MAX_INDIRECT_TX_PER_DEVICE}), evicted oldest entry`,
+                            NS,
+                        );
+                    }
+
                     addrTXs.push({
                         sendFrame: this.sendFrameDirect.bind(this, seqNum, payload, dest16, dest64),
                         timestamp: Date.now(),

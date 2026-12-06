@@ -26,7 +26,7 @@ import {
 } from "../../src/zigbee/mac.js";
 import { ZigbeeConsts } from "../../src/zigbee/zigbee.js";
 import { ZigbeeNWKConsts } from "../../src/zigbee/zigbee-nwk.js";
-import { MACHandler, type MACHandlerCallbacks } from "../../src/zigbee-stack/mac-handler.js";
+import { MACHandler, type MACHandlerCallbacks, MAX_INDIRECT_TX_PER_DEVICE } from "../../src/zigbee-stack/mac-handler.js";
 import { type NetworkParameters, StackContext, type StackContextCallbacks } from "../../src/zigbee-stack/stack-context.js";
 import { createMACFrameControl } from "../utils.js";
 
@@ -262,6 +262,39 @@ describe("MACHandler", () => {
 
             expect(result).toStrictEqual(true);
             expect(mockCallbacks.onSendFrame).toHaveBeenCalledOnce();
+        });
+
+        it("should cap indirect transmission queue per device and evict oldest entries on overflow", async () => {
+            const dest64 = 0x00124b0098765432n;
+            const dest16 = 0x5678;
+
+            mockContext.indirectTransmissions.set(dest64, []);
+
+            const overflow = 5;
+            const total = MAX_INDIRECT_TX_PER_DEVICE + overflow;
+
+            for (let i = 0; i < total; i++) {
+                await macHandler.sendFrame(i, Buffer.from([i]), dest16, dest64);
+            }
+
+            const queue = mockContext.indirectTransmissions.get(dest64)!;
+            expect(queue.length).toStrictEqual(MAX_INDIRECT_TX_PER_DEVICE);
+
+            // Draining the first entry via DATA_RQ should transmit frame `overflow` (oldest surviving)
+            const macHeader: MACHeader = {
+                frameControl: createMACFrameControl(MACFrameType.CMD, MACFrameAddressMode.SHORT, MACFrameAddressMode.EXT),
+                sequenceNumber: 1,
+                destinationPANId: 0x1a62,
+                destination16: 0x0000,
+                source64: dest64,
+                commandId: MACCommandId.DATA_RQ,
+                fcs: 0,
+            };
+            await macHandler.processDataReq(Buffer.alloc(0), 0, macHeader);
+
+            expect(mockCallbacks.onSendFrame).toHaveBeenCalledOnce();
+            expect(getOnSendFrameMock().mock.calls[0][0]).toStrictEqual(Buffer.from([overflow]));
+            expect(queue.length).toStrictEqual(MAX_INDIRECT_TX_PER_DEVICE - 1);
         });
     });
 

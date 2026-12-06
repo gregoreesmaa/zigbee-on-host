@@ -51,6 +51,8 @@ const CONFIG_NWK_LINK_STATUS_PERIOD = 15000;
 const CONFIG_NWK_LINK_STATUS_JITTER = 1000;
 /** The number of missed link status command frames before resetting the link costs to zero. */
 const CONFIG_NWK_ROUTER_AGE_LIMIT = 3;
+/** Maximum number of neighbor entries advertised per periodic coordinator link status (1 frame = 20 entries). */
+const CONFIG_NWK_LINK_STATUS_MAX_ENTRIES = 20;
 /** This is an index into Table 3-54. It indicates the default timeout in minutes for any end device that does not negotiate a different timeout value. */
 export const CONFIG_NWK_ED_TIMEOUT_DEFAULT = 8;
 /**
@@ -65,7 +67,7 @@ const CONFIG_NWK_CONCENTRATOR_DISCOVERY_TIME = 60000;
 /** The hop count radius for concentrator route discoveries. */
 const CONFIG_NWK_CONCENTRATOR_RADIUS = CONFIG_NWK_MAX_HOPS;
 /** The number of delivery failures that trigger an immediate concentrator route discoveries. */
-const CONFIG_NWK_CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD = 1;
+const CONFIG_NWK_CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD = 3;
 /** The time before a route is considered stale and less preferred (msec) */
 const CONFIG_NWK_ROUTE_STALENESS_TIME = 120000;
 /** The maximum age before a route is considered expired and removed (msec) */
@@ -76,6 +78,8 @@ const CONFIG_NWK_ROUTE_MAX_FAILURES = 3;
 const CONFIG_NWK_CONCENTRATOR_MIN_TIME = 10000;
 /** The maximum number of hops in a source route. */
 const CONFIG_NWK_MAX_SOURCE_ROUTE = 0x0c;
+/** Maximum number of cached source routes retained per destination. */
+const CONFIG_NWK_MAX_SOURCE_ROUTES_PER_DEST = 3;
 // export const CONFIG_NWK_MAX_ROUTERS = 6; // ignored, no limit with host-based
 // export const CONFIG_NWK_MAX_CHILDREN = 20; // ignored, no limit with host-based
 
@@ -171,50 +175,73 @@ export class NWKHandler {
         const links: ZigbeeNWKLinkStatus[] = [];
 
         for (const [device64, entry] of this.#context.deviceTable.entries()) {
-            if (entry.neighbor) {
-                if (entry.capabilities?.deviceType === ZigbeeMACConsts.DEVICE_TYPE_FFD) {
-                    const nextMisses = (entry.linkStatusMisses ?? 0) + 1; // XXX: technically uint16, doesn't matter with host-based
-                    entry.linkStatusMisses = nextMisses;
+            if (!entry.neighbor) {
+                continue;
+            }
 
-                    if (nextMisses > CONFIG_NWK_ROUTER_AGE_LIMIT) {
-                        links.push({
-                            address: entry.address16,
-                            incomingCost: 0,
-                            outgoingCost: 0,
-                        });
+            // Zigbee PRO §3.4.8: Link Status is router-to-router only; skip known end devices (RFDs).
+            if (entry.capabilities !== undefined && entry.capabilities.deviceType !== ZigbeeMACConsts.DEVICE_TYPE_FFD) {
+                continue;
+            }
 
-                        continue;
-                    }
-                }
+            if (entry.capabilities?.deviceType === ZigbeeMACConsts.DEVICE_TYPE_FFD) {
+                const nextMisses = (entry.linkStatusMisses ?? 0) + 1; // XXX: technically uint16, doesn't matter with host-based
+                entry.linkStatusMisses = nextMisses;
 
-                try {
-                    // calculate cost based on path cost and recent link quality
-                    const [, , pathCost] = this.findBestSourceRoute(entry.address16, device64, ignoreStale);
-                    let linkCost = pathCost ?? 1;
-
-                    // adjust cost based on recent LQA (link quality assessment) only if we have data
-                    if (entry.recentLQAs.length > 0) {
-                        const avgLQA = entry.recentLQAs.reduce((sum, lqa) => sum + lqa, 0) / entry.recentLQAs.length;
-
-                        // only apply penalty if avgLQA is valid
-                        if (!Number.isNaN(avgLQA)) {
-                            // LQA range [0..255], convert to cost penalty [0..7]
-                            // high LQA (good link) = low penalty, low LQA (bad link) = high penalty
-                            const lqaPenalty = ((255 - avgLQA) / 36) | 0;
-                            linkCost = Math.min(7, linkCost + lqaPenalty);
-                        }
-                    }
-
+                if (nextMisses > CONFIG_NWK_ROUTER_AGE_LIMIT) {
+                    // Emit zeroed cost once and evict from neighbor table so dead/moved routers aren't advertised forever
+                    entry.neighbor = false;
                     links.push({
                         address: entry.address16,
-                        incomingCost: linkCost,
-                        outgoingCost: linkCost,
+                        incomingCost: 0,
+                        outgoingCost: 0,
                     });
-                } catch {
-                    /* ignore */
+
+                    continue;
                 }
             }
+
+            try {
+                // calculate cost based on path cost and recent link quality
+                const [, , pathCost] = this.findBestSourceRoute(entry.address16, device64, ignoreStale);
+                let linkCost = pathCost ?? 1;
+
+                // adjust cost based on recent LQA (link quality assessment) only if we have data
+                if (entry.recentLQAs.length > 0) {
+                    const avgLQA = entry.recentLQAs.reduce((sum, lqa) => sum + lqa, 0) / entry.recentLQAs.length;
+
+                    // only apply penalty if avgLQA is valid
+                    if (!Number.isNaN(avgLQA)) {
+                        // LQA range [0..255], convert to cost penalty [0..7]
+                        // high LQA (good link) = low penalty, low LQA (bad link) = high penalty
+                        const lqaPenalty = ((255 - avgLQA) / 36) | 0;
+                        linkCost = Math.min(7, linkCost + lqaPenalty);
+                    }
+                }
+
+                links.push({
+                    address: entry.address16,
+                    incomingCost: linkCost,
+                    outgoingCost: linkCost,
+                });
+            } catch {
+                /* ignore */
+            }
         }
+
+        // Cap periodic broadcast to top-20 best neighbors (1 frame / 15s); live links (cost 1..7) outrank zeroed evictions (cost 0)
+        if (links.length > CONFIG_NWK_LINK_STATUS_MAX_ENTRIES) {
+            links.sort((a, b) => {
+                const rankA = a.incomingCost === 0 ? 8 : a.incomingCost;
+                const rankB = b.incomingCost === 0 ? 8 : b.incomingCost;
+
+                return rankA !== rankB ? rankA - rankB : a.address - b.address;
+            });
+            links.length = CONFIG_NWK_LINK_STATUS_MAX_ENTRIES;
+        }
+
+        // Zigbee PRO §3.4.8 requires Link Status entries to be sorted ascending by 16-bit address
+        links.sort((a, b) => a.address - b.address);
 
         await this.sendLinkStatus(links);
         this.#linkStatusTimeout?.refresh();
@@ -336,53 +363,72 @@ export class NWKHandler {
         }
 
         const now = Date.now();
-        const validEntries: SourceRouteTableEntry[] = [];
+        let bestEntry: SourceRouteTableEntry | undefined;
+        let bestScore = Number.POSITIVE_INFINITY;
+        let validEntries: SourceRouteTableEntry[] | undefined;
 
-        // filter out expired and blacklisted routes
-        for (const entry of sourceRouteEntries) {
+        // single-pass filter + best-route selection (zero-alloc when all entries are valid)
+        for (let i = 0; i < sourceRouteEntries.length; i++) {
+            const entry = sourceRouteEntries[i];
+            let invalid = false;
+
             if (!ignoreStale) {
                 const age = now - entry.lastUpdated;
 
                 // remove expired routes
                 if (age > CONFIG_NWK_ROUTE_EXPIRY_TIME) {
                     logger.debug(() => `Route to ${destination16}:${destination64} expired (age=${age}ms)`, NS);
-                    continue;
+                    invalid = true;
                 }
             }
 
             // remove blacklisted routes (too many consecutive failures)
-            if (entry.failureCount >= CONFIG_NWK_ROUTE_MAX_FAILURES) {
+            if (!invalid && entry.failureCount >= CONFIG_NWK_ROUTE_MAX_FAILURES) {
                 logger.debug(() => `Route to ${destination16}:${destination64} blacklisted (failures=${entry.failureCount})`, NS);
-                continue;
+                invalid = true;
             }
 
-            if (entry.relayAddresses.length > CONFIG_NWK_MAX_SOURCE_ROUTE) {
+            if (!invalid && entry.relayAddresses.length > CONFIG_NWK_MAX_SOURCE_ROUTE) {
                 // ignore if too many hops
-                continue;
+                invalid = true;
             }
 
             // check if any relay has too many NO_ACK
-            let relayFailed = false;
+            if (!invalid) {
+                for (let j = 0; j < entry.relayAddresses.length; j++) {
+                    const relay = entry.relayAddresses[j];
+                    const macNoACKs = this.#context.macNoACKs.get(relay);
 
-            for (const relay of entry.relayAddresses) {
-                const macNoACKs = this.#context.macNoACKs.get(relay);
-
-                if (macNoACKs !== undefined && macNoACKs >= CONFIG_NWK_CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD) {
-                    logger.debug(() => `Route to ${destination16}:${destination64} via relay ${relay} has too many NO_ACKs (${macNoACKs})`, NS);
-                    relayFailed = true;
-                    break;
+                    if (macNoACKs !== undefined && macNoACKs >= CONFIG_NWK_CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD) {
+                        logger.debug(() => `Route to ${destination16}:${destination64} via relay ${relay} has too many NO_ACKs (${macNoACKs})`, NS);
+                        invalid = true;
+                        break;
+                    }
                 }
             }
 
-            if (relayFailed) {
+            if (invalid) {
+                if (validEntries === undefined) {
+                    validEntries = sourceRouteEntries.slice(0, i);
+                }
+
                 continue;
             }
 
-            validEntries.push(entry);
+            if (validEntries !== undefined) {
+                validEntries.push(entry);
+            }
+
+            const score = this.#scoreSourceRoute(entry, now);
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestEntry = entry;
+            }
         }
 
         // update the source route table
-        if (validEntries.length === 0) {
+        if (bestEntry === undefined) {
             this.#context.sourceRouteTable.delete(destination16);
 
             const device64 = destination64 ?? this.#context.address16ToAddress64.get(destination16)!;
@@ -396,36 +442,9 @@ export class NWKHandler {
             return [undefined, undefined, undefined];
         }
 
-        if (validEntries.length !== sourceRouteEntries.length) {
+        if (validEntries !== undefined) {
             this.#context.sourceRouteTable.set(destination16, validEntries);
         }
-
-        // sort routes by composite score: path cost + staleness penalty + failure penalty + recency bonus
-        validEntries.sort((a, b) => {
-            const ageA = now - a.lastUpdated;
-            const ageB = now - b.lastUpdated;
-
-            // add staleness penalty (0-2 points based on age)
-            const stalenessPenaltyA =
-                ageA > CONFIG_NWK_ROUTE_STALENESS_TIME ? Math.min(2, (ageA - CONFIG_NWK_ROUTE_STALENESS_TIME) / CONFIG_NWK_ROUTE_STALENESS_TIME) : 0;
-            const stalenessPenaltyB =
-                ageB > CONFIG_NWK_ROUTE_STALENESS_TIME ? Math.min(2, (ageB - CONFIG_NWK_ROUTE_STALENESS_TIME) / CONFIG_NWK_ROUTE_STALENESS_TIME) : 0;
-
-            // add failure penalty (1 point per failure)
-            const failurePenaltyA = a.failureCount;
-            const failurePenaltyB = b.failureCount;
-
-            // add recency bonus (prefer recently used routes)
-            const recencyBonusA = a.lastUsed && now - a.lastUsed < 30000 ? -1 : 0;
-            const recencyBonusB = b.lastUsed && now - b.lastUsed < 30000 ? -1 : 0;
-
-            const scoreA = a.pathCost + stalenessPenaltyA + failurePenaltyA + recencyBonusA;
-            const scoreB = b.pathCost + stalenessPenaltyB + failurePenaltyB + recencyBonusB;
-
-            return scoreA - scoreB;
-        });
-
-        const bestEntry = validEntries[0];
 
         if (bestEntry.relayAddresses.length === 0) {
             // direct route (cost only, no relays)
@@ -433,6 +452,78 @@ export class NWKHandler {
         }
 
         return [bestEntry.relayAddresses.length - 1, bestEntry.relayAddresses, bestEntry.pathCost];
+    }
+
+    /**
+     * Compute composite route score (lower is better):
+     * path cost + staleness penalty + failure penalty + recency bonus.
+     */
+    #scoreSourceRoute(entry: SourceRouteTableEntry, now: number): number {
+        const age = now - entry.lastUpdated;
+        // add staleness penalty (0-2 points based on age)
+        const stalenessPenalty =
+            age > CONFIG_NWK_ROUTE_STALENESS_TIME ? Math.min(2, (age - CONFIG_NWK_ROUTE_STALENESS_TIME) / CONFIG_NWK_ROUTE_STALENESS_TIME) : 0;
+        // add recency bonus (prefer recently used routes)
+        const recencyBonus = entry.lastUsed && now - entry.lastUsed < 30000 ? -1 : 0;
+
+        return entry.pathCost + stalenessPenalty + entry.failureCount + recencyBonus;
+    }
+
+    /**
+     * Insert or refresh a source route entry while keeping per-destination table bounded
+     * to CONFIG_NWK_MAX_SOURCE_ROUTES_PER_DEST (evicting the worst/oldest route when full).
+     */
+    #upsertSourceRoute(destination16: number, newEntry: SourceRouteTableEntry): void {
+        const entries = this.#context.sourceRouteTable.get(destination16);
+
+        if (entries === undefined) {
+            this.#context.sourceRouteTable.set(destination16, [newEntry]);
+            return;
+        }
+
+        // Update existing route in-place if the relay list matches
+        for (let i = 0; i < entries.length; i++) {
+            const existing = entries[i];
+
+            if (existing.relayAddresses.length === newEntry.relayAddresses.length) {
+                let matching = true;
+
+                for (let j = 0; j < newEntry.relayAddresses.length; j++) {
+                    if (existing.relayAddresses[j] !== newEntry.relayAddresses[j]) {
+                        matching = false;
+                        break;
+                    }
+                }
+
+                if (matching) {
+                    existing.pathCost = newEntry.pathCost;
+                    existing.lastUpdated = newEntry.lastUpdated;
+                    existing.failureCount = 0;
+                    return;
+                }
+            }
+        }
+
+        if (entries.length < CONFIG_NWK_MAX_SOURCE_ROUTES_PER_DEST) {
+            entries.push(newEntry);
+            return;
+        }
+
+        // Table is full: replace the worst (highest score) / oldest entry
+        const now = Date.now();
+        let worstIndex = 0;
+        let worstScore = this.#scoreSourceRoute(entries[0], now);
+
+        for (let i = 1; i < entries.length; i++) {
+            const score = this.#scoreSourceRoute(entries[i], now);
+
+            if (score > worstScore || (score === worstScore && entries[i].lastUpdated < entries[worstIndex].lastUpdated)) {
+                worstScore = score;
+                worstIndex = i;
+            }
+        }
+
+        entries[worstIndex] = newEntry;
     }
 
     /**
@@ -940,27 +1031,7 @@ export class NWKHandler {
             }
 
             const routeEntry = this.createSourceRouteEntry(nextHopCandidates, pathCost === 0 ? nextHopCandidates.length + 1 : pathCost);
-            const existingEntries = this.#context.sourceRouteTable.get(responder16);
-
-            if (existingEntries === undefined) {
-                this.#context.sourceRouteTable.set(responder16, [routeEntry]);
-            } else {
-                const existingIndex = existingEntries.findIndex(
-                    (entry) =>
-                        entry.relayAddresses.length === routeEntry.relayAddresses.length &&
-                        entry.relayAddresses.every((relay, idx) => relay === routeEntry.relayAddresses[idx]),
-                );
-
-                if (existingIndex !== -1) {
-                    const existingEntry = existingEntries[existingIndex];
-                    existingEntry.pathCost = routeEntry.pathCost;
-                    existingEntry.lastUpdated = routeEntry.lastUpdated;
-                    existingEntry.failureCount = 0;
-                } else if (!this.hasSourceRoute(responder16, routeEntry, existingEntries)) {
-                    // TODO: do we want this here?
-                    existingEntries.push(routeEntry);
-                }
-            }
+            this.#upsertSourceRoute(responder16, routeEntry);
 
             this.markRouteSuccess(responder16);
         }
@@ -1258,13 +1329,7 @@ export class NWKHandler {
 
         if (source16 !== undefined) {
             const entry = this.createSourceRouteEntry(relays, relayCount + 1);
-            const entries = this.#context.sourceRouteTable.get(source16);
-
-            if (entries === undefined) {
-                this.#context.sourceRouteTable.set(source16, [entry]);
-            } else if (!this.hasSourceRoute(source16, entry, entries)) {
-                entries.push(entry);
-            }
+            this.#upsertSourceRoute(source16, entry);
         }
 
         return offset;
@@ -1496,27 +1561,7 @@ export class NWKHandler {
                     address === ZigbeeConsts.COORDINATOR_ADDRESS
                         ? this.createSourceRouteEntry([], pathCost)
                         : this.createSourceRouteEntry([address], pathCost + 1);
-                const entries = this.#context.sourceRouteTable.get(device.address16);
-
-                if (entries === undefined) {
-                    this.#context.sourceRouteTable.set(device.address16, [entry]);
-                } else {
-                    // check if we already have this route; if so, update it
-                    const existingIndex = entries.findIndex(
-                        (e) =>
-                            e.relayAddresses.length === entry.relayAddresses.length &&
-                            e.relayAddresses.every((relay, idx) => relay === entry.relayAddresses[idx]),
-                    );
-
-                    if (existingIndex !== -1) {
-                        // update existing route with new cost and reset failure count
-                        entries[existingIndex].pathCost = entry.pathCost;
-                        entries[existingIndex].lastUpdated = entry.lastUpdated;
-                        entries[existingIndex].failureCount = 0;
-                    } else if (!this.hasSourceRoute(device.address16, entry, entries)) {
-                        entries.push(entry);
-                    }
-                }
+                this.#upsertSourceRoute(device.address16, entry);
             }
         }
 
