@@ -2317,6 +2317,30 @@ describe("APS Handler", () => {
         routeSpy.mockRestore();
     });
 
+    it("updates source route mapping when child performs Trust Center rejoin", async () => {
+        const macHeader = { frameControl: {}, source16: 0x7103, source64: 0x00124b0000007103n } as MACHeader;
+        const nwkHeader = { frameControl: {}, source16: 0x7103, source64: 0x00124b0000007103n } as ZigbeeNWKHeader;
+
+        const payload = Buffer.alloc(11);
+        let offset = 0;
+        const child64 = 0x00124b0000008003n;
+        const child16 = 0x8003;
+        offset = payload.writeBigUInt64LE(child64, offset);
+        offset = payload.writeUInt16LE(child16, offset);
+        payload.writeUInt8(0x03, offset); // Standard Device Trust Center Rejoin
+
+        const routeSpy = vi.spyOn(mockNWKHandler, "findBestSourceRoute").mockReturnValue([0, [0x9010], 1]);
+
+        await apsHandler.processUpdateDevice(payload, 0, macHeader, nwkHeader, {} as ZigbeeAPSHeader);
+
+        const childRoutes = mockContext.sourceRouteTable.get(child16);
+        expect(childRoutes).toBeDefined();
+        expect(childRoutes?.[0].relayAddresses).toStrictEqual([0x7103, 0x9010]);
+        expect(childRoutes?.[0].pathCost).toStrictEqual(3);
+
+        routeSpy.mockRestore();
+    });
+
     it("skips source route updates when parent short address is unknown", async () => {
         const macHeader = { frameControl: {}, source64: 0x00124b0000007102n } as MACHeader;
         const nwkHeader = { frameControl: {}, source64: 0x00124b0000007102n } as ZigbeeNWKHeader;

@@ -525,10 +525,21 @@ export function encodeZigbeeNWKFrame(
     if (header.frameControl.security) {
         const [cryptedPayload, authTag, eOutOffset] = encryptZigbeePayload(data, offset, payload, securityHeader!, encryptKey);
         offset = eOutOffset;
+
+        if (offset + cryptedPayload.byteLength + authTag.byteLength > ZigbeeNWKConsts.FRAME_MAX_SIZE) {
+            throw new RangeError(
+                `NWK frame exceeds max size (${offset + cryptedPayload.byteLength + authTag.byteLength} > ${ZigbeeNWKConsts.FRAME_MAX_SIZE})`,
+            );
+        }
+
         offset += cryptedPayload.copy(data, offset);
         offset += authTag.copy(data, offset);
 
         return data.subarray(0, offset);
+    }
+
+    if (offset + payload.byteLength > ZigbeeNWKConsts.FRAME_MAX_SIZE) {
+        throw new RangeError(`NWK frame exceeds max size (${offset + payload.byteLength} > ${ZigbeeNWKConsts.FRAME_MAX_SIZE})`);
     }
 
     offset += payload.copy(data, offset);

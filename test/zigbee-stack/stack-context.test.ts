@@ -921,6 +921,45 @@ describe("StackContext", () => {
             expect(context.deviceTable.get(device64)?.neighbor).toStrictEqual(false);
             expect(context.indirectTransmissions.has(device64)).toStrictEqual(false);
         });
+
+        it("initializes indirectTransmissions when a known sleepy device rejoins directly to coordinator (neighbor=true)", async () => {
+            const sleepyCap: MACCapabilities = {
+                alternatePANCoordinator: false,
+                deviceType: 0,
+                powerSource: 0,
+                rxOnWhenIdle: false,
+                securityCapability: true,
+                allocateAddress: true,
+            };
+
+            const device16 = 0x2202;
+            const device64 = 0x00124b0000bb0002n;
+
+            context.allowJoins(0xfe, true);
+
+            // Initially joins via a router (neighbor=false) -> no indirect queue
+            const [joinStatus] = await context.associate(device16, device64, true, undefined, false, false, true);
+            expect(joinStatus).toStrictEqual(0);
+            expect(context.indirectTransmissions.has(device64)).toStrictEqual(false);
+
+            // Later rejoins directly as coordinator child (neighbor=true, rxOnWhenIdle=false) -> indirect queue must be created
+            const [rejoinStatus] = await context.associate(device16, device64, false, sleepyCap, true);
+            expect(rejoinStatus).toStrictEqual(0);
+            expect(context.deviceTable.get(device64)?.neighbor).toStrictEqual(true);
+            expect(context.indirectTransmissions.has(device64)).toStrictEqual(true);
+
+            // Preserve existing queued indirect transmissions across a subsequent direct rejoin
+            const existingQueue = context.indirectTransmissions.get(device64)!;
+            const queuedItem = {
+                sendFrame: () => Promise.resolve(),
+                timestamp: Date.now(),
+            };
+            existingQueue.push(queuedItem);
+
+            const [secondRejoinStatus] = await context.associate(device16, device64, false, sleepyCap, true);
+            expect(secondRejoinStatus).toStrictEqual(0);
+            expect(context.indirectTransmissions.get(device64)).toContain(queuedItem);
+        });
     });
 
     describe("save-serializer defensive parsing", () => {

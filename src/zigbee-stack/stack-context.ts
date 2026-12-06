@@ -1536,7 +1536,11 @@ export class StackContext {
                 device.capabilities = capabilities;
                 device.neighbor = neighbor;
 
-                if (!neighbor) {
+                if (neighbor && capabilities && !capabilities.rxOnWhenIdle) {
+                    if (!this.indirectTransmissions.has(source64!)) {
+                        this.indirectTransmissions.set(source64!, []);
+                    }
+                } else if (!neighbor || capabilities?.rxOnWhenIdle) {
                     this.indirectTransmissions.delete(source64!);
                 }
 

@@ -1953,6 +1953,14 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
 
             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
 
+            if (frames.length === 0) {
+                const indirectQueue = context.indirectTransmissions.get(options?.source64 ?? rejoiner64);
+
+                if (indirectQueue && indirectQueue.length > 0) {
+                    await indirectQueue.shift()!.sendFrame();
+                }
+            }
+
             expect(frames).toHaveLength(1);
             const macFrame = decodeMACFramePayload(frames[0]!);
             const { nwkFrameControl, nwkPayload } = decodeNWKFromMacFrame(macFrame, true);

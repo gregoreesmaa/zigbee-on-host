@@ -1241,6 +1241,10 @@ describe("Integration and End-to-End Compliance", () => {
 
             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
 
+            const indirectQueue = context.indirectTransmissions.get(device64);
+            expect(indirectQueue).toHaveLength(1);
+            await indirectQueue![0]!.sendFrame();
+
             expect(frames).toHaveLength(1);
             const decoded = decodeNwkCommandFromMac(frames[0]!, context.netParams.eui64);
             const { nwkPayload } = decoded;
@@ -1307,6 +1311,10 @@ describe("Integration and End-to-End Compliance", () => {
             const payload = Buffer.from([ZigbeeNWKCommandId.REJOIN_REQ, encodeMACCapabilities(context.deviceTable.get(device64)!.capabilities!)]);
 
             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
+
+            const indirectQueue = context.indirectTransmissions.get(device64);
+            expect(indirectQueue).toHaveLength(1);
+            await indirectQueue![0]!.sendFrame();
 
             expect(frames).toHaveLength(1);
             const decoded = decodeNwkCommandFromMac(frames[0]!, context.netParams.eui64);

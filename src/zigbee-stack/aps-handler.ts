@@ -1809,6 +1809,8 @@ export class APSHandler {
                 true, // was allowed by parent, expected valid
             );
 
+            this.#updateSourceRouteForChild(device16, nwkHeader.source16, nwkHeader.source64);
+
             if (requiresTransportKey) {
                 await this.sendTransportKeyNWK(
                     device16,
