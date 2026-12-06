@@ -4277,6 +4277,128 @@ describe("OT RCP Driver", () => {
         });
     });
 
+    describe("sendStreamRaw transient retries", () => {
+        const mockCallbacks: StackCallbacks = {
+            onFatalError: vi.fn(),
+            onMACFrame: vi.fn(),
+            onFrame: vi.fn(),
+            onGPFrame: vi.fn(),
+            onDeviceJoined: vi.fn(),
+            onDeviceRejoined: vi.fn(),
+            onDeviceLeft: vi.fn(),
+            onDeviceAuthorized: vi.fn(),
+        };
+        let driver: OTRCPDriver;
+        let saveDir: string;
+
+        const respondWithStatuses = (statuses: SpinelStatus[]) => {
+            let callIndex = 0;
+
+            return vi.spyOn(driver.transport, "write").mockImplementation(() => {
+                const status = statuses[callIndex] ?? SpinelStatus.OK;
+                const tid = driver.currentSpinelTID;
+                callIndex += 1;
+
+                queueMicrotask(() => {
+                    driver.transport.emit("data", makeSpinelLastStatus(tid, status));
+                });
+
+                return true;
+            });
+        };
+
+        beforeEach(() => {
+            saveDir = `temp_STREAM_RAW_${Math.floor(Math.random() * 1000000)}`;
+            driver = new OTRCPDriver(
+                new MockTransport(),
+                mockCallbacks,
+                {
+                    txChannel: A_CHANNEL,
+                    ccaBackoffAttempts: 1,
+                    ccaRetries: 4,
+                    enableCSMACA: true,
+                    headerUpdated: true,
+                    reTx: false,
+                    securityProcessed: true,
+                    txDelay: 0,
+                    txDelayBaseTime: 0,
+                    rxChannelAfterTxDone: A_CHANNEL,
+                },
+                {
+                    eui64: Buffer.from(A_EUI64).readBigUInt64LE(0),
+                    panId: NETDEF_PAN_ID,
+                    extendedPanId: Buffer.from(NETDEF_EXTENDED_PAN_ID).readBigUInt64LE(0),
+                    channel: A_CHANNEL,
+                    nwkUpdateId: 0,
+                    txPower: 10,
+                    networkKey: Buffer.from(NETDEF_NETWORK_KEY),
+                    networkKeyFrameCounter: 0,
+                    networkKeySequenceNumber: 0,
+                    tcKey: Buffer.from(NETDEF_TC_KEY),
+                    tcKeyFrameCounter: 0,
+                },
+                saveDir,
+            );
+        });
+
+        afterEach(() => {
+            rmSync(saveDir, { force: true, recursive: true });
+        });
+
+        it.each([
+            ["CCA_FAILURE", SpinelStatus.CCA_FAILURE],
+            ["BUSY", SpinelStatus.BUSY],
+            ["NOMEM", SpinelStatus.NOMEM],
+        ])("retries on %s and succeeds when a retry returns OK", async (_label, status) => {
+            const writeSpy = respondWithStatuses([status, status, SpinelStatus.OK]);
+
+            const promise = driver.sendStreamRaw(Buffer.from([0x01, 0x02, 0x03]));
+            await vi.runAllTimersAsync();
+            await expect(promise).resolves.toBeUndefined();
+
+            expect(writeSpy).toHaveBeenCalledTimes(3);
+        });
+
+        it("does not retry on NO_ACK and fails immediately on attempt 0", async () => {
+            const writeSpy = respondWithStatuses([SpinelStatus.NO_ACK, SpinelStatus.OK]);
+            const warningSpy = vi.spyOn(logger, "warning");
+
+            const promise = driver.sendStreamRaw(Buffer.from([0x01, 0x02, 0x03]));
+            const assertion = expect(promise).rejects.toMatchObject({
+                message: "Failed with status=NO_ACK",
+                cause: SpinelStatus.NO_ACK,
+            });
+            await vi.runAllTimersAsync();
+            await assertion;
+
+            expect(writeSpy).toHaveBeenCalledTimes(1);
+            expect(warningSpy).not.toHaveBeenCalled();
+            warningSpy.mockRestore();
+        });
+
+        it("stops after max retries and rejects when CCA_FAILURE persists", async () => {
+            const writeSpy = respondWithStatuses([
+                SpinelStatus.CCA_FAILURE,
+                SpinelStatus.CCA_FAILURE,
+                SpinelStatus.CCA_FAILURE,
+                SpinelStatus.CCA_FAILURE,
+            ]);
+            const warningSpy = vi.spyOn(logger, "warning");
+
+            const promise = driver.sendStreamRaw(Buffer.from([0x01, 0x02, 0x03]));
+            const assertion = expect(promise).rejects.toMatchObject({
+                message: "Failed with status=CCA_FAILURE",
+                cause: SpinelStatus.CCA_FAILURE,
+            });
+            await vi.runAllTimersAsync();
+            await assertion;
+
+            expect(writeSpy).toHaveBeenCalledTimes(4);
+            expect(warningSpy).toHaveBeenCalledTimes(1);
+            warningSpy.mockRestore();
+        });
+    });
+
     it.skip("NOT A TEST - only meant for quick local parsing", async () => {
         const saveDir = `temp_TMP_${Math.floor(Math.random() * 1000000)}`;
         const mockTransport = new MockTransport();

@@ -48,6 +48,16 @@ const NS = "ot-rcp-driver";
 // const SPINEL_FRAME_BUFFER_SIZE = SPINEL_FRAME_MAX_SIZE + SPINEL_ENCRYPTER_EXTRA_DATA_SIZE;
 
 const CONFIG_TID_MASK = 0x0e;
+const STREAM_RAW_MAX_RETRIES = 3;
+const STREAM_RAW_RETRY_BASE_MS = 20;
+const STREAM_RAW_RETRY_STEP_MS = 20;
+const STREAM_RAW_RETRY_JITTER_MS = 15;
+
+const isTransientStreamRawError = (error: unknown): boolean => {
+    const cause = error instanceof Error ? error.cause : undefined;
+
+    return cause === SpinelStatus.CCA_FAILURE || cause === SpinelStatus.BUSY || cause === SpinelStatus.NOMEM;
+};
 
 export interface TransportInterfaceEventMap {
     data: [data: Buffer];
@@ -410,7 +420,37 @@ export class OTRCPDriver {
     }
 
     public async sendStreamRaw(payload: Buffer): Promise<void> {
-        await this.setProperty(writePropertyStreamRaw(payload, this.#streamRawConfig));
+        const frame = writePropertyStreamRaw(payload, this.#streamRawConfig);
+
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await this.setProperty(frame);
+
+                return;
+            } catch (error) {
+                if (!isTransientStreamRawError(error)) {
+                    throw error;
+                }
+
+                if (attempt >= STREAM_RAW_MAX_RETRIES) {
+                    logger.warning(`---> SPINEL STREAM_RAW failed after ${attempt + 1} attempts: ${(error as Error).message}`, NS);
+                    throw error;
+                }
+
+                const delayMs =
+                    STREAM_RAW_RETRY_BASE_MS + attempt * STREAM_RAW_RETRY_STEP_MS + Math.floor(Math.random() * STREAM_RAW_RETRY_JITTER_MS);
+
+                logger.debug(
+                    () =>
+                        `---> SPINEL STREAM_RAW transient failure (${(error as Error).message}), retrying attempt ${attempt + 1}/${STREAM_RAW_MAX_RETRIES} in ${delayMs}ms`,
+                    NS,
+                );
+
+                await new Promise<void>((resolve) => {
+                    setTimeout(resolve, delayMs);
+                });
+            }
+        }
     }
 
     /**
