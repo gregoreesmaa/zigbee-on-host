@@ -2309,7 +2309,10 @@ describe("APS Handler", () => {
 
         await apsHandler.processUpdateDevice(payload, 0, macHeader, nwkHeader, {} as ZigbeeAPSHeader);
 
-        expect(mockContext.sourceRouteTable.get(child16)).toBeDefined();
+        const childRoutes = mockContext.sourceRouteTable.get(child16);
+        expect(childRoutes).toBeDefined();
+        expect(childRoutes?.[0].relayAddresses).toStrictEqual([0x7101, 0x9001, 0x9002]);
+        expect(childRoutes?.[0].pathCost).toStrictEqual(4);
 
         routeSpy.mockRestore();
     });
@@ -2479,5 +2482,261 @@ describe("APS Handler", () => {
 
         leaveSpy.mockRestore();
         warnSpy.mockRestore();
+    });
+
+    describe("fallback source route seeding for routed frames", () => {
+        it("seeds fallback route via forwarding router and delivers ZDO reply on first packet", async () => {
+            const router16 = 0x1111;
+            const router64 = 0x00124b0000001111n;
+            const child16 = 0x5555;
+            const child64 = 0x00124b0000005555n;
+
+            mockContext.configAttributes.nodeDescriptor = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x8f, 0x34, 0x12]);
+
+            mockContext.deviceTable.set(router64, {
+                address16: router16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: true,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(router16, router64);
+
+            mockContext.deviceTable.set(child64, {
+                address16: child16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: false,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(child16, child64);
+
+            const macHeader: MACHeader = {
+                ...createMACHeader(),
+                source16: router16,
+                source64: undefined,
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+            };
+            const nwkHeader: ZigbeeNWKHeader = {
+                frameControl: {
+                    frameType: 0,
+                    protocolVersion: 2,
+                    discoverRoute: 0,
+                    multicast: false,
+                    security: true,
+                    sourceRoute: false,
+                    extendedDestination: false,
+                    extendedSource: false,
+                    endDeviceInitiator: false,
+                },
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+                source16: child16,
+                source64: child64,
+                radius: 10,
+                seqNum: 42,
+            };
+            const apsHeader: ZigbeeAPSHeader = {
+                frameControl: {
+                    frameType: ZigbeeAPSFrameType.DATA,
+                    deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+                    ackFormat: false,
+                    security: false,
+                    ackRequest: false,
+                    extendedHeader: false,
+                },
+                destEndpoint: ZigbeeConsts.ZDO_ENDPOINT,
+                clusterId: ZigbeeConsts.NODE_DESCRIPTOR_REQUEST,
+                profileId: ZigbeeConsts.ZDO_PROFILE_ID,
+                sourceEndpoint: ZigbeeConsts.ZDO_ENDPOINT,
+                counter: 7,
+            };
+            const zdoReqPayload = Buffer.from([0x05, 0x00, 0x00]); // seq=5, addr=0x0000
+
+            await apsHandler.processFrame(zdoReqPayload, macHeader, nwkHeader, apsHeader, 200);
+
+            const seededRoutes = mockContext.sourceRouteTable.get(child16);
+            expect(seededRoutes).toHaveLength(1);
+            expect(seededRoutes?.[0].relayAddresses).toStrictEqual([router16]);
+            expect(seededRoutes?.[0].pathCost).toStrictEqual(2);
+
+            // ZDO reply sent via router16 (not direct to child16)
+            expect(mockMACHandler.sendFrame).toHaveBeenCalledTimes(1);
+            expect(mockMACHandler.sendFrame).toHaveBeenCalledWith(expect.any(Number), expect.any(Buffer), router16, undefined);
+        });
+
+        it("prepends forwarding router before its own source route relays in closest-to-destination order", async () => {
+            const hop1Router16 = 0x2222;
+            const hop1Router64 = 0x00124b0000002222n;
+            const fwdRouter16 = 0x3333;
+            const fwdRouter64 = 0x00124b0000003333n;
+            const child16 = 0x6666;
+            const child64 = 0x00124b0000006666n;
+
+            mockContext.configAttributes.nodeDescriptor = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x8f, 0x34, 0x12]);
+
+            mockContext.deviceTable.set(hop1Router64, {
+                address16: hop1Router16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: true,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(hop1Router16, hop1Router64);
+
+            mockContext.deviceTable.set(fwdRouter64, {
+                address16: fwdRouter16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: false,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(fwdRouter16, fwdRouter64);
+            mockContext.sourceRouteTable.set(fwdRouter16, [mockNWKHandler.createSourceRouteEntry([hop1Router16], 2)]);
+
+            mockContext.deviceTable.set(child64, {
+                address16: child16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: false,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(child16, child64);
+
+            const macHeader: MACHeader = {
+                ...createMACHeader(),
+                source16: fwdRouter16,
+                source64: undefined,
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+            };
+            const nwkHeader: ZigbeeNWKHeader = {
+                frameControl: {
+                    frameType: 0,
+                    protocolVersion: 2,
+                    discoverRoute: 0,
+                    multicast: false,
+                    security: true,
+                    sourceRoute: false,
+                    extendedDestination: false,
+                    extendedSource: false,
+                    endDeviceInitiator: false,
+                },
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+                source16: child16,
+                source64: child64,
+                radius: 10,
+                seqNum: 43,
+            };
+            const apsHeader: ZigbeeAPSHeader = {
+                frameControl: {
+                    frameType: ZigbeeAPSFrameType.DATA,
+                    deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+                    ackFormat: false,
+                    security: false,
+                    ackRequest: false,
+                    extendedHeader: false,
+                },
+                destEndpoint: ZigbeeConsts.ZDO_ENDPOINT,
+                clusterId: ZigbeeConsts.NODE_DESCRIPTOR_REQUEST,
+                profileId: ZigbeeConsts.ZDO_PROFILE_ID,
+                sourceEndpoint: ZigbeeConsts.ZDO_ENDPOINT,
+                counter: 8,
+            };
+
+            await apsHandler.processFrame(Buffer.from([0x06, 0x00, 0x00]), macHeader, nwkHeader, apsHeader, 200);
+
+            const seededRoutes = mockContext.sourceRouteTable.get(child16);
+            expect(seededRoutes).toHaveLength(1);
+            // Closest-to-destination (fwdRouter16) first, closest-to-coordinator (hop1Router16) last
+            expect(seededRoutes?.[0].relayAddresses).toStrictEqual([fwdRouter16, hop1Router16]);
+            expect(seededRoutes?.[0].pathCost).toStrictEqual(3);
+
+            // First MAC hop from coordinator must be hop1Router16 (last entry in relayAddresses)
+            expect(mockMACHandler.sendFrame).toHaveBeenCalledWith(expect.any(Number), expect.any(Buffer), hop1Router16, undefined);
+        });
+
+        it("does not overwrite an existing valid source route", async () => {
+            const existingRouter16 = 0x4444;
+            const fwdRouter16 = 0x4445;
+            const child16 = 0x7777;
+            const child64 = 0x00124b0000007777n;
+
+            mockContext.deviceTable.set(child64, {
+                address16: child16,
+                capabilities: undefined,
+                authorized: true,
+                neighbor: false,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            mockContext.address16ToAddress64.set(child16, child64);
+            mockContext.sourceRouteTable.set(child16, [mockNWKHandler.createSourceRouteEntry([existingRouter16], 2)]);
+
+            const macHeader: MACHeader = {
+                ...createMACHeader(),
+                source16: fwdRouter16,
+                source64: undefined,
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+            };
+            const nwkHeader: ZigbeeNWKHeader = {
+                frameControl: {
+                    frameType: 0,
+                    protocolVersion: 2,
+                    discoverRoute: 0,
+                    multicast: false,
+                    security: true,
+                    sourceRoute: false,
+                    extendedDestination: false,
+                    extendedSource: false,
+                    endDeviceInitiator: false,
+                },
+                destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
+                source16: child16,
+                source64: child64,
+                radius: 10,
+                seqNum: 44,
+            };
+            const apsHeader: ZigbeeAPSHeader = {
+                frameControl: {
+                    frameType: ZigbeeAPSFrameType.DATA,
+                    deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+                    ackFormat: false,
+                    security: false,
+                    ackRequest: false,
+                    extendedHeader: false,
+                },
+                destEndpoint: 1,
+                clusterId: 0x0006,
+                profileId: 0x0104,
+                sourceEndpoint: 1,
+                counter: 9,
+            };
+
+            await apsHandler.processFrame(Buffer.from([0x01]), macHeader, nwkHeader, apsHeader, 200);
+
+            expect(mockContext.sourceRouteTable.get(child16)?.[0].relayAddresses).toStrictEqual([existingRouter16]);
+        });
     });
 });

@@ -735,14 +735,68 @@ export class APSHandler {
         try {
             const [, parentRelays] = this.#nwkHandler.findBestSourceRoute(parent16, parent64);
 
-            if (parentRelays) {
-                this.#context.sourceRouteTable.set(child16, [this.#nwkHandler.createSourceRouteEntry(parentRelays, parentRelays.length + 1)]);
+            if (parentRelays && parentRelays.length > 0) {
+                const relays = parentRelays[0] === parent16 ? [...parentRelays] : [parent16, ...parentRelays];
+
+                this.#context.sourceRouteTable.set(child16, [this.#nwkHandler.createSourceRouteEntry(relays, relays.length + 1)]);
             } else {
                 this.#context.sourceRouteTable.set(child16, [this.#nwkHandler.createSourceRouteEntry([parent16], 2)]);
             }
         } catch {
             /* ignore (no known route yet) */
         }
+    }
+
+    #ensureFallbackSourceRoute(macHeader: MACHeader, nwkHeader: ZigbeeNWKHeader): void {
+        if (
+            macHeader.source16 === undefined ||
+            nwkHeader.source16 === undefined ||
+            macHeader.source16 === nwkHeader.source16 ||
+            macHeader.source16 === ZigbeeConsts.COORDINATOR_ADDRESS ||
+            macHeader.source16 >= ZigbeeConsts.BCAST_MIN ||
+            nwkHeader.source16 === ZigbeeConsts.COORDINATOR_ADDRESS ||
+            nwkHeader.source16 >= ZigbeeConsts.BCAST_MIN
+        ) {
+            return;
+        }
+
+        const source64 = nwkHeader.source64 ?? this.#context.address16ToAddress64.get(nwkHeader.source16);
+        const device = source64 !== undefined ? this.#context.deviceTable.get(source64) : undefined;
+
+        if (device === undefined || device.neighbor) {
+            return;
+        }
+
+        const existingRoutes = this.#context.sourceRouteTable.get(nwkHeader.source16);
+
+        if (existingRoutes !== undefined && existingRoutes.length > 0) {
+            try {
+                const [relayIndex] = this.#nwkHandler.findBestSourceRoute(nwkHeader.source16, source64);
+
+                if (relayIndex !== undefined) {
+                    return;
+                }
+            } catch {
+                /* fall through to seed fallback route */
+            }
+        }
+
+        let parentRelays: number[] | undefined;
+
+        try {
+            [, parentRelays] = this.#nwkHandler.findBestSourceRoute(macHeader.source16, macHeader.source64);
+        } catch {
+            /* forwarding router may not be in deviceTable yet; use direct 1-hop relay via macHeader.source16 */
+        }
+
+        const relays =
+            parentRelays !== undefined && parentRelays.length > 0
+                ? parentRelays[0] === macHeader.source16
+                    ? [...parentRelays]
+                    : [macHeader.source16, ...parentRelays]
+                : [macHeader.source16];
+
+        this.#context.sourceRouteTable.set(nwkHeader.source16, [this.#nwkHandler.createSourceRouteEntry(relays, relays.length + 1)]);
     }
 
     /**
@@ -1054,6 +1108,8 @@ export class APSHandler {
                         `<=== APS DATA[macSrc=${macHeader.source16}:${macHeader.source64} nwkSrc=${nwkHeader.source16}:${nwkHeader.source64} seqNum=${nwkHeader.seqNum} profileId=${apsHeader.profileId} clusterId=${apsHeader.clusterId} srcEp=${apsHeader.sourceEndpoint} dstEp=${apsHeader.destEndpoint} bcast=${macHeader.destination16 === ZigbeeMACConsts.BCAST_ADDR || (nwkHeader.destination16 !== undefined && nwkHeader.destination16 >= ZigbeeConsts.BCAST_MIN)}]`,
                     NS,
                 );
+
+                this.#ensureFallbackSourceRoute(macHeader, nwkHeader);
 
                 if (apsHeader.profileId === ZigbeeConsts.ZDO_PROFILE_ID) {
                     if (apsHeader.clusterId === ZigbeeConsts.END_DEVICE_ANNOUNCE) {

@@ -684,8 +684,8 @@ describe("OT RCP Driver", () => {
             expect(driver.context.address16ToAddress64.get(3457)).toStrictEqual(12656887476334n);
             expect(driver.context.address16ToAddress64.get(9674)).toStrictEqual(12328965645634n);
             expect(driver.context.address16ToAddress64.get(54748)).toStrictEqual(234367481234n);
-            expect(driver.context.indirectTransmissions.size).toStrictEqual(1);
-            expect(driver.context.indirectTransmissions.get(12328965645634n)).toStrictEqual([]);
+            expect(driver.context.indirectTransmissions.size).toStrictEqual(0);
+            expect(driver.context.indirectTransmissions.get(12328965645634n)).toBeUndefined();
             expect(driver.context.sourceRouteTable.size).toStrictEqual(2);
             const route1 = driver.context.sourceRouteTable.get(1)!;
             expect(route1).toHaveLength(2);
@@ -949,7 +949,7 @@ describe("OT RCP Driver", () => {
             expect(status).toStrictEqual(MACAssociationStatus.SUCCESS);
             expect(newAddr16).toStrictEqual(network16);
 
-            // device, joins allowed
+            // device, joins allowed (non-neighbor RFD does not use coordinator indirect queue)
             network16 = driver.context.assignNetworkAddress();
             network64 = randomBigInt();
             [status, newAddr16] = await driver.context.associate(network16, network64, true, structuredClone(COMMON_RFD_MAC_CAP), false);
@@ -958,7 +958,7 @@ describe("OT RCP Driver", () => {
             expect(newAddr16).toStrictEqual(network16);
             expect(driver.context.deviceTable.get(network64)).toBeDefined();
             expect(driver.context.address16ToAddress64.get(network16)).toBeDefined();
-            expect(driver.context.indirectTransmissions.get(network64)).toBeDefined();
+            expect(driver.context.indirectTransmissions.get(network64)).toBeUndefined();
             expect(driver.context.sourceRouteTable.get(network16)).toBeUndefined();
             expect(driver.context.pendingAssociations.get(network64)).toBeUndefined();
 
@@ -1267,7 +1267,7 @@ describe("OT RCP Driver", () => {
             expect(driver.context.sourceRouteTable.get(network16)).toBeUndefined();
             expect(driver.context.pendingAssociations.get(network64)).toBeUndefined();
 
-            // RFD
+            // RFD (non-neighbor)
             network16 = driver.context.assignNetworkAddress();
             network64 = randomBigInt();
             [status, newAddr16] = await driver.context.associate(network16, network64, true, structuredClone(COMMON_RFD_MAC_CAP), false);
@@ -1276,7 +1276,7 @@ describe("OT RCP Driver", () => {
             expect(newAddr16).toStrictEqual(network16);
             expect(driver.context.deviceTable.get(network64)).toBeDefined();
             expect(driver.context.address16ToAddress64.get(network16)).toBeDefined();
-            expect(driver.context.indirectTransmissions.get(network64)).toBeDefined();
+            expect(driver.context.indirectTransmissions.get(network64)).toBeUndefined();
             expect(driver.context.sourceRouteTable.get(network16)).toBeUndefined();
             expect(driver.context.pendingAssociations.get(network64)).toBeUndefined();
 

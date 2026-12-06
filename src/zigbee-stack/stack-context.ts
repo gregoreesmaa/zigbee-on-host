@@ -1211,7 +1211,7 @@ export class StackContext {
                 });
                 this.address16ToAddress64.set(address16, address64);
 
-                if (decodedCap && !decodedCap.rxOnWhenIdle) {
+                if (neighbor && decodedCap && !decodedCap.rxOnWhenIdle) {
                     this.indirectTransmissions.set(address64, []);
                 }
 
@@ -1521,8 +1521,10 @@ export class StackContext {
                 this.address16ToAddress64.set(newAddress16, source64!);
 
                 // `processUpdateDevice` has no `capabilities` info, device is joined through router, so, no indirect tx for coordinator
-                if (capabilities && !capabilities.rxOnWhenIdle) {
+                if (neighbor && capabilities && !capabilities.rxOnWhenIdle) {
                     this.indirectTransmissions.set(source64!, []);
+                } else {
+                    this.indirectTransmissions.delete(source64!);
                 }
 
                 requiresTransportKey = true;
@@ -1533,6 +1535,10 @@ export class StackContext {
                 device.address16 = newAddress16;
                 device.capabilities = capabilities;
                 device.neighbor = neighbor;
+
+                if (!neighbor) {
+                    this.indirectTransmissions.delete(source64!);
+                }
 
                 if (device.lastTransportedNetworkKeySeq !== this.netParams.networkKeySequenceNumber) {
                     requiresTransportKey = true;

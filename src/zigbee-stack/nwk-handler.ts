@@ -230,11 +230,12 @@ export class NWKHandler {
      * DEVICE SCOPE: Coordinator, routers (N/A)
      */
     public async sendPeriodicManyToOneRouteRequest(): Promise<void> {
-        if (Date.now() > this.#lastMTORRTime + CONFIG_NWK_CONCENTRATOR_MIN_TIME) {
+        const now = Date.now();
+
+        if (now > this.#lastMTORRTime + CONFIG_NWK_CONCENTRATOR_MIN_TIME) {
+            this.#lastMTORRTime = now;
             await this.sendRouteReq(ZigbeeNWKManyToOne.WITH_SOURCE_ROUTING, ZigbeeConsts.BCAST_DEFAULT);
             this.#manyToOneRouteRequestTimeout?.refresh();
-
-            this.#lastMTORRTime = Date.now();
         }
     }
 

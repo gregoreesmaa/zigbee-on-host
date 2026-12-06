@@ -1306,6 +1306,28 @@ describe("NWK Handler", () => {
             expect(mockMACHandler.sendFrame).toHaveBeenCalled();
         });
 
+        it("throttles concurrent sendPeriodicManyToOneRouteRequest calls before sendRouteReq resolves", async () => {
+            let resolveRouteReq!: (value: boolean) => void;
+            const sendRouteReqSpy = vi.spyOn(nwkHandler, "sendRouteReq").mockImplementation(
+                () =>
+                    new Promise<boolean>((resolve) => {
+                        resolveRouteReq = resolve;
+                    }),
+            );
+
+            const first = nwkHandler.sendPeriodicManyToOneRouteRequest();
+            const second = nwkHandler.sendPeriodicManyToOneRouteRequest();
+            const third = nwkHandler.sendPeriodicManyToOneRouteRequest();
+
+            expect(sendRouteReqSpy).toHaveBeenCalledTimes(1);
+
+            resolveRouteReq(true);
+            await Promise.all([first, second, third]);
+
+            expect(sendRouteReqSpy).toHaveBeenCalledTimes(1);
+            sendRouteReqSpy.mockRestore();
+        });
+
         it("should detect duplicate source route entries", () => {
             const device16 = 0x1234;
 

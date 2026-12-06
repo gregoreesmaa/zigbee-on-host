@@ -846,6 +846,81 @@ describe("StackContext", () => {
                 }
             }
         });
+
+        it("does not create indirectTransmissions on loadState for non-neighbor sleepy devices", async () => {
+            const sleepyCap: MACCapabilities = {
+                alternatePANCoordinator: false,
+                deviceType: 0,
+                powerSource: 0,
+                rxOnWhenIdle: false,
+                securityCapability: true,
+                allocateAddress: true,
+            };
+
+            const directChild64 = 0x00124b0000aa0001n;
+            const routerChild64 = 0x00124b0000aa0002n;
+
+            context.deviceTable.set(directChild64, {
+                address16: 0x1101,
+                capabilities: sleepyCap,
+                authorized: true,
+                neighbor: true,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            context.address16ToAddress64.set(0x1101, directChild64);
+
+            context.deviceTable.set(routerChild64, {
+                address16: 0x1102,
+                capabilities: sleepyCap,
+                authorized: true,
+                neighbor: false,
+                lastTransportedNetworkKeySeq: undefined,
+                recentLQAs: [],
+                incomingNWKFrameCounter: undefined,
+                endDeviceTimeout: undefined,
+                linkStatusMisses: 0,
+            });
+            context.address16ToAddress64.set(0x1102, routerChild64);
+
+            await context.saveState();
+
+            const reloaded = new StackContext(mockStackContextCallbacks, join(saveDir, "zoh.save"), createNetParams());
+            await reloaded.loadState();
+
+            expect(reloaded.indirectTransmissions.has(directChild64)).toStrictEqual(true);
+            expect(reloaded.indirectTransmissions.has(routerChild64)).toStrictEqual(false);
+        });
+
+        it("clears stale indirectTransmissions when a sleepy device rejoins via a router (neighbor=false)", async () => {
+            const sleepyCap: MACCapabilities = {
+                alternatePANCoordinator: false,
+                deviceType: 0,
+                powerSource: 0,
+                rxOnWhenIdle: false,
+                securityCapability: true,
+                allocateAddress: true,
+            };
+
+            const device16 = 0x2201;
+            const device64 = 0x00124b0000bb0001n;
+
+            context.allowJoins(0xfe, true);
+
+            // Initially joins directly as coordinator child -> indirect queue created
+            const [joinStatus] = await context.associate(device16, device64, true, sleepyCap, true);
+            expect(joinStatus).toStrictEqual(0);
+            expect(context.indirectTransmissions.has(device64)).toStrictEqual(true);
+
+            // Rejoins via a router (neighbor=false) -> stale indirect queue must be removed
+            const [rejoinStatus] = await context.associate(device16, device64, false, undefined, false, false, true);
+            expect(rejoinStatus).toStrictEqual(0);
+            expect(context.deviceTable.get(device64)?.neighbor).toStrictEqual(false);
+            expect(context.indirectTransmissions.has(device64)).toStrictEqual(false);
+        });
     });
 
     describe("save-serializer defensive parsing", () => {
