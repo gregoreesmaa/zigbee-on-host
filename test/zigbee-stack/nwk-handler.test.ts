@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { MockInstance } from "vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../src/utils/logger.js";
-import { MACAssociationStatus, type MACCapabilities, type MACHeader } from "../../src/zigbee/mac.js";
+import { MACAssociationStatus, type MACCapabilities, type MACHeader, ZigbeeMACConsts } from "../../src/zigbee/mac.js";
 import { makeKeyedHashByType, registerDefaultHashedKeys, ZigbeeConsts, ZigbeeKeyType } from "../../src/zigbee/zigbee.js";
 import { ZigbeeNWKCommandId, ZigbeeNWKConsts, type ZigbeeNWKHeader } from "../../src/zigbee/zigbee-nwk.js";
 import { MACHandler, type MACHandlerCallbacks } from "../../src/zigbee-stack/mac-handler.js";
@@ -311,45 +311,51 @@ describe("NWK Handler", () => {
         it.each([
             [0, [[0, 0]]],
             [1, [[0, 1]]],
-            [27, [[0, 27]]],
-            [28, [[0, 28]]],
+            [20, [[0, 20]]],
             [
-                29,
+                21,
                 [
-                    [0, 28],
-                    [27, 2],
+                    [0, 20],
+                    [19, 2],
                 ],
             ],
             [
-                55,
+                25,
                 [
-                    [0, 28],
-                    [27, 28],
+                    [0, 20],
+                    [19, 6],
                 ],
             ],
             [
-                56,
+                39,
                 [
-                    [0, 28],
-                    [27, 28],
-                    [54, 2],
+                    [0, 20],
+                    [19, 20],
                 ],
             ],
             [
-                82,
+                40,
                 [
-                    [0, 28],
-                    [27, 28],
-                    [54, 28],
+                    [0, 20],
+                    [19, 20],
+                    [38, 2],
                 ],
             ],
             [
-                83,
+                58,
                 [
-                    [0, 28],
-                    [27, 28],
-                    [54, 28],
-                    [81, 2],
+                    [0, 20],
+                    [19, 20],
+                    [38, 20],
+                ],
+            ],
+            [
+                60,
+                [
+                    [0, 20],
+                    [19, 20],
+                    [38, 20],
+                    [57, 3],
                 ],
             ],
         ])("sends %i link status commands", async (count, frames) => {
@@ -364,6 +370,8 @@ describe("NWK Handler", () => {
 
             expect(sendCommandSpy).toHaveBeenCalledTimes(frames.length);
 
+            const seenAddresses = new Set<number>();
+
             for (const [index, [start, frameLinkCount]] of frames.entries()) {
                 const options =
                     frameLinkCount |
@@ -372,10 +380,11 @@ describe("NWK Handler", () => {
                 const bytes = [ZigbeeNWKCommandId.LINK_STATUS, options];
 
                 for (const link of links.slice(start, start + frameLinkCount)) {
+                    seenAddresses.add(link.address);
                     bytes.push(link.address & 0xff, link.address >> 8, link.incomingCost | (link.outgoingCost << 4));
                 }
 
-                expect(bytes.length).toBeLessThanOrEqual(ZigbeeNWKConsts.PAYLOAD_MIN_SIZE);
+                expect(bytes.length).toBeLessThanOrEqual(62);
                 expect(sendCommandSpy).toHaveBeenNthCalledWith(
                     index + 1,
                     ZigbeeNWKCommandId.LINK_STATUS,
@@ -386,6 +395,32 @@ describe("NWK Handler", () => {
                     undefined,
                     1,
                 );
+            }
+
+            expect(seenAddresses.size).toStrictEqual(count);
+        });
+
+        it.each([25, 60])("encodes %i link status entries within safe MAC/NWK MTU without truncating MIC", async (count) => {
+            const links = Array.from({ length: count }, (_, address) => ({
+                address: address + 0x100,
+                incomingCost: (address % 7) + 1,
+                outgoingCost: ((address + 1) % 7) + 1,
+            }));
+            const sendFrameSpy = vi.mocked(mockMACHandler.sendFrame);
+            sendFrameSpy.mockClear();
+
+            await nwkHandler.sendLinkStatus(links);
+
+            const expectedFrames = Math.ceil((count - 1) / 19);
+            expect(sendFrameSpy).toHaveBeenCalledTimes(expectedFrames);
+
+            for (const call of sendFrameSpy.mock.calls) {
+                const macFrame = call[1] as Buffer;
+                const nwkFrameLength = macFrame.byteLength - ZigbeeMACConsts.HEADER_SIZE;
+                // 11B MAC hdr/FCS + 16B NWK hdr + 14B aux sec hdr + <=62B payload + 4B MIC = <=107B MAC frame (<=127B), <=96B NWK frame (<=102B safe MAC payload & <=116B NWK max)
+                expect(macFrame.byteLength).toBeLessThanOrEqual(ZigbeeMACConsts.FRAME_MAX_SIZE);
+                expect(nwkFrameLength).toBeLessThanOrEqual(ZigbeeMACConsts.PAYLOAD_MAX_SAFE_SIZE);
+                expect(nwkFrameLength).toBeLessThanOrEqual(ZigbeeNWKConsts.FRAME_MAX_SIZE);
             }
         });
     });

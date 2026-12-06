@@ -17,7 +17,7 @@ import type { ZigbeeNWKGPHeader } from "../zigbee/zigbee-nwkgp.js";
 import { encodeCoordinatorDescriptors } from "./descriptors.js";
 import { CONFIG_NWK_MAX_HOPS } from "./nwk-handler.js";
 import {
-    estimateTLVStateSize,
+    calculateTLVSize,
     type ParsedState,
     readTLVs,
     SAVE_FORMAT_VERSION,
@@ -1032,9 +1032,48 @@ export class StackContext {
      * - END_MARKER
      */
     public async saveState(): Promise<void> {
-        // estimate buffer size (generous upper bound)
-        const estimatedSize = estimateTLVStateSize(this.deviceTable.size, this.appLinkKeyTable.size);
-        const state = Buffer.allocUnsafe(estimatedSize);
+        let totalSize =
+            calculateTLVSize(1) + // VERSION
+            calculateTLVSize(8) + // EUI64
+            calculateTLVSize(2) + // PAN_ID
+            calculateTLVSize(8) + // EXTENDED_PAN_ID
+            calculateTLVSize(1) + // CHANNEL
+            calculateTLVSize(1) + // NWK_UPDATE_ID
+            calculateTLVSize(1) + // TX_POWER
+            calculateTLVSize(this.netParams.networkKey.byteLength) + // NETWORK_KEY
+            calculateTLVSize(4) + // NETWORK_KEY_FRAME_COUNTER
+            calculateTLVSize(1) + // NETWORK_KEY_SEQUENCE_NUMBER
+            calculateTLVSize(this.netParams.tcKey.byteLength) + // TC_KEY
+            calculateTLVSize(4) + // TC_KEY_FRAME_COUNTER
+            1; // END_MARKER
+
+        // pre-serialize device entries so total buffer size is exact (no ERR_OUT_OF_RANGE at any device/route count)
+        const deviceEntries: Buffer[] = [];
+
+        for (const [device64, device] of this.deviceTable) {
+            const sourceRouteEntries = this.sourceRouteTable.get(device.address16);
+            const deviceEntry = serializeDeviceEntry(
+                device64,
+                device.address16,
+                device.capabilities ? encodeMACCapabilities(device.capabilities) : 0x00,
+                device.authorized,
+                device.neighbor,
+                device.lastTransportedNetworkKeySeq,
+                sourceRouteEntries,
+            );
+            deviceEntries.push(deviceEntry);
+            totalSize += calculateTLVSize(deviceEntry.byteLength);
+        }
+
+        const appLinkKeyEntries: Buffer[] = [];
+
+        for (const entry of this.appLinkKeyTable.values()) {
+            const serializedEntry = serializeAppLinkKeyEntry(entry.deviceA, entry.deviceB, entry.key);
+            appLinkKeyEntries.push(serializedEntry);
+            totalSize += calculateTLVSize(serializedEntry.byteLength);
+        }
+
+        const state = Buffer.allocUnsafe(totalSize);
         let offset = 0;
 
         // write version first
@@ -1063,22 +1102,11 @@ export class StackContext {
         );
 
         // device table (count is implicit in number of DEVICE_ENTRY tags)
-        for (const [device64, device] of this.deviceTable) {
-            const sourceRouteEntries = this.sourceRouteTable.get(device.address16);
-            const deviceEntry = serializeDeviceEntry(
-                device64,
-                device.address16,
-                device.capabilities ? encodeMACCapabilities(device.capabilities) : 0x00,
-                device.authorized,
-                device.neighbor,
-                device.lastTransportedNetworkKeySeq,
-                sourceRouteEntries,
-            );
+        for (const deviceEntry of deviceEntries) {
             offset = writeTLV(state, offset, TLVTag.DEVICE_ENTRY, deviceEntry);
         }
 
-        for (const entry of this.appLinkKeyTable.values()) {
-            const serializedEntry = serializeAppLinkKeyEntry(entry.deviceA, entry.deviceB, entry.key);
+        for (const serializedEntry of appLinkKeyEntries) {
             offset = writeTLV(state, offset, TLVTag.APP_LINK_KEY_ENTRY, serializedEntry);
         }
 

@@ -752,6 +752,100 @@ describe("StackContext", () => {
 
             expect(regeneratedDeviceInfo).toBeUndefined();
         });
+
+        it.each([
+            [200, 6],
+            [500, 4],
+        ])("saves and reloads %i devices with %i multi-hop source routes each without buffer overflow", async (deviceCount, routesPerDevice) => {
+            const capabilities: MACCapabilities = {
+                alternatePANCoordinator: false,
+                deviceType: 1,
+                powerSource: 1,
+                rxOnWhenIdle: true,
+                securityCapability: true,
+                allocateAddress: true,
+            };
+
+            const baseTimestamp = 1_700_000_000_000;
+
+            for (let i = 0; i < deviceCount; i++) {
+                const address64 = 0x00124b0001000000n + BigInt(i);
+                const address16 = 0x1000 + i;
+
+                context.deviceTable.set(address64, {
+                    address16,
+                    capabilities,
+                    authorized: true,
+                    neighbor: i < 20,
+                    lastTransportedNetworkKeySeq: i % 2 === 0 ? 1 : undefined,
+                    recentLQAs: [],
+                    incomingNWKFrameCounter: undefined,
+                    endDeviceTimeout: undefined,
+                    linkStatusMisses: 0,
+                });
+                context.address16ToAddress64.set(address16, address64);
+
+                const routes: SourceRouteTableEntry[] = [];
+
+                for (let r = 0; r < routesPerDevice; r++) {
+                    const hopCount = 2 + ((i + r) % 5);
+                    const relayAddresses = Array.from({ length: hopCount }, (_, h) => 0x0100 + ((i + r + h) % 100));
+
+                    routes.push({
+                        relayAddresses,
+                        pathCost: hopCount + 1,
+                        lastUpdated: baseTimestamp + i * 10 + r,
+                        failureCount: 0,
+                        lastUsed: undefined,
+                    });
+                }
+
+                context.sourceRouteTable.set(address16, routes);
+            }
+
+            // Also include app link keys to cover all serialized sections
+            for (let k = 0; k < 25; k++) {
+                context.setAppLinkKey(0x00124b0001000000n + BigInt(k), 0x00124b0001000000n + BigInt(k + 1), Buffer.alloc(16, k + 1));
+            }
+
+            await context.saveState();
+
+            const statePath = join(saveDir, "zoh.save");
+            const reloaded = new StackContext(mockStackContextCallbacks, statePath, createNetParams());
+
+            await reloaded.loadState();
+
+            expect(reloaded.deviceTable.size).toStrictEqual(deviceCount);
+            expect(reloaded.address16ToAddress64.size).toStrictEqual(deviceCount);
+            expect(reloaded.sourceRouteTable.size).toStrictEqual(deviceCount);
+            expect(reloaded.appLinkKeyTable.size).toStrictEqual(25);
+
+            // Verify exact round-trip fidelity on first, middle, and last devices
+            for (const i of [0, Math.floor(deviceCount / 2), deviceCount - 1]) {
+                const address64 = 0x00124b0001000000n + BigInt(i);
+                const address16 = 0x1000 + i;
+                const dev = reloaded.deviceTable.get(address64);
+
+                expect(dev).toBeDefined();
+                expect(dev?.address16).toStrictEqual(address16);
+                expect(dev?.authorized).toStrictEqual(true);
+                expect(dev?.neighbor).toStrictEqual(i < 20);
+                expect(dev?.lastTransportedNetworkKeySeq).toStrictEqual(i % 2 === 0 ? 1 : undefined);
+
+                const routes = reloaded.sourceRouteTable.get(address16);
+
+                expect(routes).toHaveLength(routesPerDevice);
+
+                for (let r = 0; r < routesPerDevice; r++) {
+                    const hopCount = 2 + ((i + r) % 5);
+                    const expectedRelays = Array.from({ length: hopCount }, (_, h) => 0x0100 + ((i + r + h) % 100));
+
+                    expect(routes?.[r].relayAddresses).toStrictEqual(expectedRelays);
+                    expect(routes?.[r].pathCost).toStrictEqual(hopCount + 1);
+                    expect(routes?.[r].lastUpdated).toStrictEqual(baseTimestamp + i * 10 + r);
+                }
+            }
+        });
     });
 
     describe("save-serializer defensive parsing", () => {

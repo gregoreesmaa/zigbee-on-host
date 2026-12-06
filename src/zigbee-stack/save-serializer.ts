@@ -580,16 +580,25 @@ export function serializeDeviceEntry(
     lastTransportedNetworkKeySeq: number | undefined,
     sourceRouteEntries?: SourceRouteTableEntry[],
 ): Buffer {
-    // Estimate size generously
-    let estimatedSize = 100; // base fields with TLV overhead
+    let totalSize =
+        calculateTLVSize(8) + // DEVICE_ADDRESS64
+        calculateTLVSize(2) + // DEVICE_ADDRESS16
+        calculateTLVSize(1) + // DEVICE_CAPABILITIES
+        calculateTLVSize(1) + // DEVICE_AUTHORIZED
+        calculateTLVSize(1) + // DEVICE_NEIGHBOR
+        (lastTransportedNetworkKeySeq !== undefined ? calculateTLVSize(1) : 0); // DEVICE_LAST_NWK_KEY_SEQ
+
+    const serializedRoutes: Buffer[] = [];
 
     if (sourceRouteEntries) {
         for (const entry of sourceRouteEntries) {
-            estimatedSize += calculateTLVSize(50 + entry.relayAddresses.length * 2);
+            const routeEntry = serializeSourceRouteEntry(entry.pathCost, entry.relayAddresses, entry.lastUpdated);
+            serializedRoutes.push(routeEntry);
+            totalSize += calculateTLVSize(routeEntry.byteLength);
         }
     }
 
-    const buffer = Buffer.allocUnsafe(estimatedSize);
+    const buffer = Buffer.allocUnsafe(totalSize);
     let offset = 0;
     // Write device core fields
     offset = writeTLVBigUInt64LE(buffer, offset, DeviceTLVTag.DEVICE_ADDRESS64, address64);
@@ -603,11 +612,8 @@ export function serializeDeviceEntry(
     }
 
     // Write source route entries (if any)
-    if (sourceRouteEntries) {
-        for (const entry of sourceRouteEntries) {
-            const routeEntry = serializeSourceRouteEntry(entry.pathCost, entry.relayAddresses, entry.lastUpdated);
-            offset = writeTLV(buffer, offset, DeviceTLVTag.SOURCE_ROUTE_ENTRY, routeEntry);
-        }
+    for (const routeEntry of serializedRoutes) {
+        offset = writeTLV(buffer, offset, DeviceTLVTag.SOURCE_ROUTE_ENTRY, routeEntry);
     }
 
     return buffer.subarray(0, offset);

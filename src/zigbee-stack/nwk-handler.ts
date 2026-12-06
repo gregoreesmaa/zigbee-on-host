@@ -1557,10 +1557,9 @@ export class NWKHandler {
 
         const cmdHeaderSize = 2;
         const linkSize = 3;
-        const maxLinksPerFrame = Math.min(
-            Math.floor((ZigbeeNWKConsts.PAYLOAD_MIN_SIZE - cmdHeaderSize) / linkSize),
-            ZigbeeNWKConsts.CMD_LINK_OPTION_COUNT_MASK,
-        );
+        // 16B NWK hdr (with extendedSource) + 14B aux sec hdr + 2B cmd hdr + 60B links (20*3) + 4B MIC = 96B (<= aMaxMACSafePayloadSize 102B & NWK FRAME_MAX_SIZE 116B)
+        const maxLinksPayloadSize = 60;
+        const maxLinksPerFrame = Math.min(Math.floor(maxLinksPayloadSize / linkSize), ZigbeeNWKConsts.CMD_LINK_OPTION_COUNT_MASK);
         let linksOffset = 0;
         let firstFrame = true;
 
